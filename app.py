@@ -20,6 +20,7 @@ DEFAULT_BASE_EXCLUDES = (
 )
 
 RAW_GRADING_EXCLUDES = ["psa", "bgs", "sgc", "cgc", "csg", "hga", "beckett", "graded", "slab", "slabbed"]
+MAX_COMPS = 5
 
 def load_secret(key_name):
     """Safely reads from st.secrets without crashing if no secrets file exists."""
@@ -215,9 +216,9 @@ def get_item_watch_count(token, item_id):
 
 def fetch_sold_comps_auto(
     api_key, search_query, fallback_ship, condition_type, grade, mode, specific_parallel,
-    exclude_csv, exclude_numbered, player="", card_set="", card_num=""
+    exclude_csv, exclude_numbered, player="", card_set="", card_num="", max_comps=MAX_COMPS
 ):
-    """Fetches recent sold listings from SoldComps, filters to exact card/grade/parallel, and returns last 10 comps + 30d volume."""
+    """Fetches recent sold listings from SoldComps, filters to exact card/grade/parallel, and returns detailed comps + 30d volume."""
     url = "https://api.sold-comps.com/v1/scrape"
     headers = {"Authorization": f"Bearer {api_key.strip()}"}
     params = {"keyword": search_query, "ebaySite": "ebay.com"}
@@ -227,7 +228,7 @@ def fetch_sold_comps_auto(
     data = resp.json()
     items = data.get("items") or data.get("results") or []
 
-    totals = []
+    comp_records = []
     sold_30d = 0
     cutoff_30d = datetime.now(timezone.utc).date() - timedelta(days=30)
 
@@ -244,10 +245,9 @@ def fetch_sold_comps_auto(
         price = float(raw_price) if raw_price else 0.0
         ship = float(raw_ship) if raw_ship is not None else fallback_ship
 
-        if price > 0:
-            totals.append(price + ship)
+        sold_date_str = item.get("endedAt") or item.get("date") or item.get("soldDate") or ""
+        display_date = sold_date_str[:10] if sold_date_str else "N/A"
 
-        sold_date_str = item.get("endedAt") or item.get("date") or item.get("soldDate")
         if sold_date_str:
             try:
                 sold_dt = datetime.fromisoformat(sold_date_str[:10]).date()
@@ -256,7 +256,17 @@ def fetch_sold_comps_auto(
             except ValueError:
                 pass
 
-    return totals[:10], sold_30d
+        if price > 0:
+            comp_records.append({
+                "Date": display_date,
+                "Title": title,
+                "Sold Price ($)": round(price, 2),
+                "Shipping ($)": round(ship, 2),
+                "Total ($)": round(price + ship, 2),
+                "URL": item.get("url") or item.get("itemWebUrl") or None,
+            })
+
+    return comp_records[:max_comps], sold_30d
 
 def parse_total_cost(item, fallback_ship):
     price = float(item.get("price", {}).get("value", 0.0))
@@ -345,9 +355,9 @@ else:
 c_comp1, c_comp2 = st.columns([3, 2])
 with c_comp1:
     comps_input = st.text_input(
-        "Manual Sold Comps Override (Optional, up to last 10 sales, comma-separated $)",
+        f"Manual Sold Comps Override (Optional, up to last {MAX_COMPS} sales, comma-separated $)",
         placeholder="Auto-filled if SoldComps key is set",
-        help="Leave blank to use SoldComps automatically, or paste up to 10 recent sold totals manually."
+        help=f"Leave blank to use SoldComps automatically, or paste up to {MAX_COMPS} recent sold totals manually."
     )
 with c_comp2:
     sold_30d_count = st.number_input(
@@ -378,16 +388,17 @@ if st.button("Scan eBay Market", type="primary"):
         condition_label = target_grade if card_condition == "Graded" else "Raw (Ungraded)"
         st.caption(f"Scanning **{condition_label}** | Query sent to APIs: `{base_query}`")
 
-        # 1. Get Last 10 Sold Comps (Auto via SoldComps or Manual Override)
-        raw_comps = []
+        # 1. Get Last 5 Sold Comps (Auto via SoldComps or Manual Override)
+        comp_records = []
         if SOLDCOMPS_API_KEY and not comps_input.strip():
             try:
-                with st.spinner("Pulling & filtering last 10 sold comps from SoldComps..."):
-                    raw_comps, auto_sold_30d = fetch_sold_comps_auto(
+                with st.spinner(f"Pulling & filtering last {MAX_COMPS} sold comps from SoldComps..."):
+                    comp_records, auto_sold_30d = fetch_sold_comps_auto(
                         SOLDCOMPS_API_KEY, base_query, active_fallback_ship,
                         card_condition, target_grade, parallel_mode, specific_parallel,
                         exclude_keywords, exclude_numbered,
-                        player=player_name, card_set=set_name, card_num=card_number
+                        player=player_name, card_set=set_name, card_num=card_number,
+                        max_comps=MAX_COMPS
                     )
                     if auto_sold_30d > 0:
                         sold_30d_count = auto_sold_30d
@@ -395,34 +406,45 @@ if st.button("Scan eBay Market", type="primary"):
                 st.warning(f"SoldComps lookup failed ({e}). Falling back to manual comps.")
         elif comps_input.strip():
             try:
-                raw_comps = [float(x.strip().replace("$", "")) for x in comps_input.split(",") if x.strip()][:10]
+                manual_vals = [float(x.strip().replace("$", "")) for x in comps_input.split(",") if x.strip()][:MAX_COMPS]
+                for idx, val in enumerate(manual_vals, start=1):
+                    comp_records.append({
+                        "Date": "Manual",
+                        "Title": f"Manual Comp #{idx}",
+                        "Sold Price ($)": round(val, 2),
+                        "Shipping ($)": 0.00,
+                        "Total ($)": round(val, 2),
+                        "URL": None,
+                    })
             except ValueError:
                 st.error("Invalid format in Sold Comps. Use numbers separated by commas.")
                 st.stop()
 
-        # Drop Highest & Lowest of Last 10 Sales to Determine Average Comp
-        recent_sales = raw_comps[:10]
-        trimmed_comps = []
-        if len(recent_sales) >= 3:
-            sorted_comps = sorted(recent_sales)
-            dropped_low = sorted_comps[0]
-            dropped_high = sorted_comps[-1]
-            trimmed_comps = sorted_comps[1:-1]
-            avg_comp = sum(trimmed_comps) / len(trimmed_comps)
-            median_comp = statistics.median(recent_sales)
-            st.caption(
-                f"Last {len(recent_sales)} comps: {', '.join(f'${c:.2f}' for c in recent_sales)} "
-                f"| Dropped Low: **${dropped_low:.2f}** & High: **${dropped_high:.2f}** "
-                f"(Averaging middle {len(trimmed_comps)} sales)"
-            )
-        elif recent_sales:
-            trimmed_comps = recent_sales
-            avg_comp = sum(recent_sales) / len(recent_sales)
-            median_comp = statistics.median(recent_sales)
-            st.caption(
-                f"Found {len(recent_sales)} comp(s): {', '.join(f'${c:.2f}' for c in recent_sales)} "
-                f"(Need at least 3 sales to drop high & low)"
-            )
+        # Drop Highest & Lowest of Last 5 Sales and Tag Each Comp for Review Table
+        recent_comps = comp_records[:MAX_COMPS]
+        trimmed_totals = []
+        all_totals = [c["Total ($)"] for c in recent_comps]
+
+        if len(recent_comps) >= 3:
+            sorted_indices = sorted(range(len(recent_comps)), key=lambda i: recent_comps[i]["Total ($)"])
+            low_idx = sorted_indices[0]
+            high_idx = sorted_indices[-1]
+            for i, comp in enumerate(recent_comps):
+                if i == low_idx:
+                    comp["Status"] = "⬇️ Dropped (Low)"
+                elif i == high_idx:
+                    comp["Status"] = "⬆️ Dropped (High)"
+                else:
+                    comp["Status"] = "✅ Included"
+                    trimmed_totals.append(comp["Total ($)"])
+            avg_comp = sum(trimmed_totals) / len(trimmed_totals)
+            median_comp = statistics.median(all_totals)
+        elif recent_comps:
+            for comp in recent_comps:
+                comp["Status"] = "✅ Included (Need 3+ to trim)"
+                trimmed_totals.append(comp["Total ($)"])
+            avg_comp = sum(trimmed_totals) / len(trimmed_totals)
+            median_comp = statistics.median(all_totals)
         else:
             avg_comp = 0.0
             median_comp = 0.0
@@ -456,11 +478,31 @@ if st.button("Scan eBay Market", type="primary"):
                 m1.metric(
                     "Avg Comp (Excl. High/Low)",
                     f"${avg_comp:.2f}" if avg_comp else "Not Set",
-                    f"Middle {len(trimmed_comps)} of {len(recent_sales)} sales" if len(recent_sales) >= 3 else None
+                    f"Middle {len(trimmed_totals)} of {len(recent_comps)} sales" if len(recent_comps) >= 3 else None
                 )
                 m2.metric("Median Comp", f"${median_comp:.2f}" if median_comp else "Not Set")
                 m3.metric(f"Target Buy ({discount_pct}% Off)", f"${target_buy_price:.2f}" if target_buy_price else "Not Set")
                 m4.metric("Sell-Through Rate", f"{str_pct:.1f}%", f"{sold_30d_count} sold / {total_active} active")
+
+                # --- Recent Sold Comps Review Table ---
+                st.subheader(f"🧾 Recent Sold Comps Review (Last {len(recent_comps)} Found)")
+                if recent_comps:
+                    df_comps = pd.DataFrame(recent_comps)[
+                        ["Status", "Date", "Title", "Sold Price ($)", "Shipping ($)", "Total ($)", "URL"]
+                    ]
+                    st.dataframe(
+                        df_comps,
+                        column_config={
+                            "Sold Price ($)": st.column_config.NumberColumn(format="$%.2f"),
+                            "Shipping ($)": st.column_config.NumberColumn(format="$%.2f"),
+                            "Total ($)": st.column_config.NumberColumn(format="$%.2f"),
+                            "URL": st.column_config.LinkColumn("eBay Link", display_text="View Sold"),
+                        },
+                        hide_index=True,
+                        use_container_width=True
+                    )
+                else:
+                    st.info("No matching sold comps found. Enter manual comps above or adjust your exclusion keywords.")
 
                 # --- Tabs for All 8 Metrics ---
                 tab1, tab2, tab3, tab4 = st.tabs([
@@ -511,7 +553,10 @@ if st.button("Scan eBay Market", type="primary"):
                         df_bin = pd.DataFrame(rows).sort_values(by="Total ($)")
                         st.dataframe(
                             df_bin,
-                            column_config={"URL": st.column_config.LinkColumn("eBay Link")},
+                            column_config={
+                                "Total ($)": st.column_config.NumberColumn(format="$%.2f"),
+                                "URL": st.column_config.LinkColumn("eBay Link", display_text="Open Listing"),
+                            },
                             hide_index=True,
                             use_container_width=True
                         )
@@ -552,7 +597,10 @@ if st.button("Scan eBay Market", type="primary"):
                     if auc_rows:
                         st.dataframe(
                             pd.DataFrame(auc_rows),
-                            column_config={"URL": st.column_config.LinkColumn("eBay Link")},
+                            column_config={
+                                "Current Bid + Ship ($)": st.column_config.NumberColumn(format="$%.2f"),
+                                "URL": st.column_config.LinkColumn("eBay Link", display_text="Open Auction"),
+                            },
                             hide_index=True,
                             use_container_width=True
                         )
@@ -613,7 +661,10 @@ if st.button("Scan eBay Market", type="primary"):
                     if spread_rows:
                         st.dataframe(
                             pd.DataFrame(spread_rows),
-                            column_config={"URL": st.column_config.LinkColumn("eBay Link")},
+                            column_config={
+                                "Lowest BIN + Ship ($)": st.column_config.NumberColumn(format="$%.2f"),
+                                "URL": st.column_config.LinkColumn("eBay Link", display_text="Open Listing"),
+                            },
                             hide_index=True,
                             use_container_width=True
                         )
@@ -653,7 +704,10 @@ if st.button("Scan eBay Market", type="primary"):
                     if broad_rows:
                         st.dataframe(
                             pd.DataFrame(broad_rows),
-                            column_config={"URL": st.column_config.LinkColumn("eBay Link")},
+                            column_config={
+                                "Total ($)": st.column_config.NumberColumn(format="$%.2f"),
+                                "URL": st.column_config.LinkColumn("eBay Link", display_text="Open Listing"),
+                            },
                             hide_index=True,
                             use_container_width=True
                         )
