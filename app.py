@@ -4,11 +4,15 @@ import requests
 import base64
 import statistics
 import re
+import uuid
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 
 # --- Page Config ---
 st.set_page_config(page_title="Grassi Cards: Pro Arbitrage Scanner", layout="wide")
 st.title("📈 Grassi Cards: Pro Arbitrage Scanner")
+
+COMPSNIPER_BASE = "https://api.compsniper.com"
 
 DEFAULT_BASE_EXCLUDES = (
     "refractor, auto, autograph, mojo, shimmer, speckle, raywave, sapphire, mega, "
@@ -19,8 +23,19 @@ DEFAULT_BASE_EXCLUDES = (
     "printing plate, numbered"
 )
 
-RAW_GRADING_EXCLUDES = ["psa", "bgs", "sgc", "cgc", "csg", "hga", "beckett", "graded", "slab", "slabbed"]
-MAX_COMPS = 5
+RAW_GRADING_EXCLUDES = [
+    "psa", "bgs", "sgc", "cgc", "csg", "hga", "beckett", "graded", "slab", "slabbed"
+]
+MAX_COMPS = 10
+
+def get_eastern_tz():
+    """Returns America/New_York tzinfo with a safe UTC-5 fallback on Windows."""
+    try:
+        return ZoneInfo("America/New_York")
+    except Exception:
+        return timezone(timedelta(hours=-5))
+
+EASTERN_TZ = get_eastern_tz()
 
 def load_secret(key_name):
     """Safely reads from st.secrets without crashing if no secrets file exists."""
@@ -29,7 +44,115 @@ def load_secret(key_name):
     except Exception:
         return ""
 
-# --- Sidebar: API & Strategy Settings ---
+# --- Initialize Session State ---
+for state_key in ("scan_results", "psa_card_data", "research_data", "cert_lookup_data"):
+    if state_key not in st.session_state:
+        st.session_state[state_key] = None
+
+# --- Generic Safe Parsing Helpers ---
+def clean_float(val, default=None):
+    """Safely parses numbers, '$1,234.50' strings, or {'value': ...} dicts."""
+    if val is None or val == "":
+        return default
+    if isinstance(val, dict):
+        return clean_float(val.get("value") or val.get("amount"), default)
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        cleaned = re.sub(r"[^0-9.-]", "", val)
+        if not cleaned or cleaned in ("-", ".", "-."):
+            return default
+        try:
+            return float(cleaned)
+        except ValueError:
+            return default
+    return default
+
+def parse_iso_date(date_str):
+    """Parses ISO-8601 or YYYY-MM-DD strings into a timezone-aware UTC datetime."""
+    if not date_str:
+        return None
+    s = str(date_str).strip()
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        try:
+            return datetime.strptime(s[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+
+def format_http_error(resp):
+    """Returns a concise HTTP status + body message for easier API debugging."""
+    body = (resp.text or "").strip().replace("\n", " ")
+    if len(body) > 300:
+        body = body[:300] + "..."
+    return f"HTTP {resp.status_code}: {body or resp.reason}"
+
+def compsniper_get(api_key, path, params, timeout=25):
+    """Calls a CompSniper GET endpoint with Bearer auth and clear error reporting."""
+    url = f"{COMPSNIPER_BASE}{path}"
+    headers = {"Authorization": f"Bearer {api_key.strip()}"}
+    resp = requests.get(url, headers=headers, params=params, timeout=timeout)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"CompSniper {path} failed ({format_http_error(resp)})")
+    return resp.json()
+
+def extract_comp_price(item):
+    """Prefers acceptedOfferPrice when acceptedOfferPriceStatus == 'found', else falls back to soldPrice/price."""
+    status = str(item.get("acceptedOfferPriceStatus", "")).strip().lower()
+    accepted = clean_float(item.get("acceptedOfferPrice"))
+    sold = clean_float(item.get("soldPrice"))
+    fallback = clean_float(item.get("price"))
+
+    if status == "found" and accepted is not None and accepted > 0:
+        return accepted, "Accepted BO"
+    if accepted is not None and accepted > 0 and sold is None:
+        return accepted, "Accepted BO"
+    if sold is not None and sold > 0:
+        return sold, "Sold Price"
+    if fallback is not None and fallback > 0:
+        return fallback, "Sold Price"
+    return 0.0, "N/A"
+
+# --- Fee, Net Profit & Grading EV Helpers ---
+def calc_ebay_fees(sale_price, is_store=False, promoted_pct=3.5):
+    """
+    Calculates eBay Trading Card Final Value Fee, per-order fee, and Promoted Listings fee.
+    - Standard: 13.25% up to $7,500 per item (2.35% above)
+    - Eligible eBay Store: 12.35% up to $2,500 per item (2.35% above)
+    - Per-order fee: $0.30 at $10 or less / $0.40 over $10
+    Assumes buyer-paid shipping covers outbound postage.
+    """
+    if sale_price is None or sale_price <= 0:
+        return 0.0, 0.0, 0.0
+    threshold = 2500.0 if is_store else 7500.0
+    base_rate = 0.1235 if is_store else 0.1325
+    fvf = (min(sale_price, threshold) * base_rate) + (max(0.0, sale_price - threshold) * 0.0235)
+    per_order = 0.30 if sale_price <= 10.0 else 0.40
+    promoted = sale_price * (promoted_pct / 100.0)
+    return fvf, per_order, promoted
+
+def calc_flip_metrics(buy_total_cost, est_exit_price, is_store=False, promoted_pct=3.5):
+    """Returns (net_profit, net_margin_pct, net_proceeds) for flipping a card at est_exit_price."""
+    if est_exit_price is None or est_exit_price <= 0:
+        return None, None, 0.0
+    fvf, per_order, promoted = calc_ebay_fees(est_exit_price, is_store=is_store, promoted_pct=promoted_pct)
+    net_proceeds = est_exit_price - fvf - per_order - promoted
+    net_profit = net_proceeds - buy_total_cost
+    net_margin_pct = (net_profit / est_exit_price) * 100.0
+    return round(net_profit, 2), round(net_margin_pct, 1), round(net_proceeds, 2)
+
+def calc_max_buy_for_margin(est_exit_price, target_margin_pct, is_store=False, promoted_pct=3.5):
+    """Returns maximum all-in buy cost to achieve target_margin_pct on est_exit_price."""
+    if est_exit_price is None or est_exit_price <= 0:
+        return 0.0
+    _, _, net_proceeds = calc_flip_metrics(0.0, est_exit_price, is_store=is_store, promoted_pct=promoted_pct)
+    return max(0.0, round(net_proceeds - (est_exit_price * (target_margin_pct / 100.0)), 2))
+
+# --- Sidebar: API Credentials & Strategy Settings ---
 with st.sidebar:
     st.header("🔑 eBay Browse API Credentials")
     EBAY_APP_ID = st.text_input(
@@ -44,13 +167,41 @@ with st.sidebar:
     ).strip()
 
     st.divider()
-    st.header("📊 SoldComps API (Auto-Comps)")
-    SOLDCOMPS_API_KEY = st.text_input(
-        "SoldComps API Key (Optional)",
-        value=load_secret("SOLDCOMPS_API_KEY"),
+    st.header("🎯 CompSniper API")
+    COMPSNIPER_API_KEY = st.text_input(
+        "CompSniper API Key",
+        value=load_secret("COMPSNIPER_API_KEY"),
         type="password",
-        help="Leave blank to enter sold comps manually."
+        help="Starts with cs_live_. Leave blank to enter sold comps manually."
     ).strip()
+
+    st.divider()
+    st.header("💰 Fee & Profit Defaults")
+    ebay_fee_tier = st.selectbox(
+        "eBay Trading Card Fee Tier",
+        [
+            "Standard (13.25% up to $7,500)",
+            "eBay Store (12.35% up to $2,500)"
+        ],
+        index=0,
+        help="2.35% above threshold; plus $0.30/order at $10 or less, or $0.40/order over $10."
+    )
+    is_ebay_store = ebay_fee_tier.startswith("eBay Store")
+    promoted_pct = st.slider(
+        "Promoted Listings Ad Rate (%)",
+        min_value=0.0, max_value=15.0, value=3.5, step=0.5,
+        help="Typical default range is 3%–4%. Buyer-paid shipping is assumed to cover postage."
+    )
+    target_margin_pct = st.slider(
+        "Target Net Margin Flag (%)",
+        min_value=5, max_value=40, value=15, step=1,
+        help="15% minimum (15%–20% typical flip target). Profit ÷ Resale Item Price."
+    )
+    psa_grading_fee = st.number_input(
+        "PSA Grading Fee for Raw EV ($)",
+        min_value=0.0, value=31.99, step=1.00,
+        help="Defaults to PSA Value Bulk ($31.99). Adjust for higher tiers or prep/shipping costs."
+    )
 
     st.divider()
     st.header("⚙️ Deal & Filter Settings")
@@ -60,7 +211,7 @@ with st.sidebar:
     stale_days_threshold = st.number_input("Stale Inventory Threshold (Days)", value=30, step=5)
     casual_seller_max_fb = st.number_input("Casual Seller Max Feedback", value=100, step=25)
     max_auction_bids = st.number_input("Low-Bid Auction Max Bids", value=5, step=1)
-    auction_hours_left = st.number_input("Auctions Ending Within (Hours)", value=3, step=1)
+    auction_hours_left = st.number_input("Off-Peak / Low-Bid Window (Hours)", value=3, step=1)
 
 # --- Parallel, Card Number, Grade & Query Filtering Helpers ---
 def get_effective_excludes(exclude_csv, player="", card_set="", specific_parallel=""):
@@ -103,7 +254,6 @@ def build_search_query(player, card_set, condition_type, grade, mode, specific_p
         single_word_excludes = [w for w in excludes if " " not in w]
         neg_tokens.extend([f"-{w}" for w in single_word_excludes])
 
-    # Keep total query safely within eBay's 350-character limit
     for tok in neg_tokens[:22]:
         candidate = f"{query} {tok}".strip()
         if len(candidate) <= 320:
@@ -112,6 +262,20 @@ def build_search_query(player, card_set, condition_type, grade, mode, specific_p
             break
 
     return query
+
+def build_research_keyword(player, card_set, card_num, condition_type, grade, mode, specific_parallel):
+    """Builds a shorter positive-only keyword for /v1/research/sold (every word must appear in titles)."""
+    parts = []
+    if card_set and card_set.strip():
+        parts.append(card_set.strip())
+    parts.append(player.strip())
+    if card_num and card_num.strip():
+        parts.append(card_num.strip().lstrip("#").strip())
+    if mode == "Specific Parallel" and specific_parallel.strip():
+        parts.append(specific_parallel.strip())
+    if condition_type == "Graded" and grade and grade.strip():
+        parts.append(grade.strip())
+    return " ".join(parts)
 
 def matches_card_number(title, card_num):
     """Matches #307, # 307, 307, or BCP-50 while ignoring serial numbers like /307."""
@@ -162,7 +326,7 @@ def matches_card_filter(
 
     return True
 
-# --- eBay Browse API Helper Functions ---
+# --- eBay Browse API Helpers ---
 @st.cache_data(ttl=6000)
 def get_ebay_oauth_token(app_id, cert_id):
     """Generates an OAuth Application Access Token for the eBay Browse API."""
@@ -178,7 +342,8 @@ def get_ebay_oauth_token(app_id, cert_id):
         "scope": "https://api.ebay.com/oauth/api_scope",
     }
     resp = requests.post(url, headers=headers, data=data, timeout=15)
-    resp.raise_for_status()
+    if resp.status_code >= 400:
+        raise RuntimeError(f"eBay OAuth failed ({format_http_error(resp)})")
     return resp.json()["access_token"]
 
 def search_browse_api(token, query, filter_str="", sort="newlyListed", limit=50):
@@ -188,17 +353,15 @@ def search_browse_api(token, query, filter_str="", sort="newlyListed", limit=50)
         "Authorization": f"Bearer {token}",
         "X-EBAY-C-MARKETPLACE-ID": "EBAY_US",
     }
-    params = {
-        "q": query,
-        "limit": limit,
-        "sort": sort,
-    }
+    params = {"q": query, "limit": limit, "sort": sort}
     if filter_str:
         params["filter"] = filter_str
     resp = requests.get(url, headers=headers, params=params, timeout=15)
-    resp.raise_for_status()
+    if resp.status_code >= 400:
+        raise RuntimeError(f"eBay Browse API failed ({format_http_error(resp)})")
     return resp.json()
 
+@st.cache_data(ttl=1800)
 def get_item_watch_count(token, item_id):
     """Fetches individual item details to retrieve watchCount if available."""
     url = f"https://api.ebay.com/buy/browse/v1/item/{item_id}"
@@ -214,23 +377,65 @@ def get_item_watch_count(token, item_id):
         pass
     return "N/A"
 
-def fetch_sold_comps_auto(
-    api_key, search_query, fallback_ship, condition_type, grade, mode, specific_parallel,
+# --- CompSniper Cached API Helpers (1 credit per unique query, cached 1 hour) ---
+@st.cache_data(ttl=3600)
+def fetch_compsniper_scrape_cached(api_key, search_query):
+    """
+    Main Scan: GET /v1/scrape (1 credit) with bestOfferPrice=true and relevance=true.
+    Returns raw JSON payload so filtering changes don't burn another credit.
+    """
+    params = {
+        "keyword": search_query,
+        "ebaySite": "ebay.com",
+        "bestOfferPrice": "true",
+        "relevance": "true",
+    }
+    return compsniper_get(api_key, "/v1/scrape", params, timeout=25)
+
+@st.cache_data(ttl=3600)
+def fetch_compsniper_psa_card_cached(api_key, query_text="", spec_id=""):
+    """
+    On-demand PSA Gem Rate & Pop Report: GET /v1/psa/card (1 credit, timeRange=0).
+    Uses specId when provided; otherwise sends keyword query.
+    """
+    if spec_id and spec_id.strip():
+        params = {"specId": spec_id.strip(), "timeRange": "0"}
+    else:
+        params = {"q": query_text.strip(), "timeRange": "0"}
+    return compsniper_get(api_key, "/v1/psa/card", params, timeout=25)
+
+@st.cache_data(ttl=3600)
+def fetch_compsniper_research_cached(api_key, keyword):
+    """
+    On-demand 3-Year Sold History: GET /v1/research/sold (1 credit, singleUnitOnly=true).
+    """
+    params = {
+        "keyword": keyword.strip(),
+        "singleUnitOnly": "true",
+    }
+    return compsniper_get(api_key, "/v1/research/sold", params, timeout=30)
+
+@st.cache_data(ttl=3600)
+def fetch_compsniper_cardladder_cert_cached(api_key, cert_num, grader):
+    """On-demand Card Ladder CL Value lookup: GET /v1/cardladder/cert (1 credit)."""
+    params = {"cert": cert_num.strip(), "grader": grader.lower()}
+    return compsniper_get(api_key, "/v1/cardladder/cert", params, timeout=25)
+
+@st.cache_data(ttl=3600)
+def fetch_compsniper_psa_cert_cached(api_key, cert_num):
+    """On-demand PSA Cert verification & population-higher lookup: GET /v1/psa/cert (1 credit)."""
+    params = {"cert": cert_num.strip()}
+    return compsniper_get(api_key, "/v1/psa/cert", params, timeout=25)
+
+def parse_compsniper_scrape(
+    data, fallback_ship, condition_type, grade, mode, specific_parallel,
     exclude_csv, exclude_numbered, player="", card_set="", card_num="", max_comps=MAX_COMPS
 ):
-    """Fetches recent sold listings from SoldComps, filters to exact card/grade/parallel, and returns detailed comps + 30d volume."""
-    url = "https://api.sold-comps.com/v1/scrape"
-    headers = {"Authorization": f"Bearer {api_key.strip()}"}
-    params = {"keyword": search_query, "ebaySite": "ebay.com"}
-
-    resp = requests.get(url, headers=headers, params=params, timeout=20)
-    resp.raise_for_status()
-    data = resp.json()
-    items = data.get("items") or data.get("results") or []
-
+    """Filters /v1/scrape results into comp records, 30-day volume, and p25/p75 volatility stats."""
+    items = data.get("items") or data.get("results") or data.get("listings") or []
     comp_records = []
     sold_30d = 0
-    cutoff_30d = datetime.now(timezone.utc).date() - timedelta(days=30)
+    cutoff_30d = datetime.now(timezone.utc) - timedelta(days=30)
 
     for item in items:
         title = item.get("title", "")
@@ -240,56 +445,156 @@ def fetch_sold_comps_auto(
         ):
             continue
 
-        raw_price = item.get("soldPrice") or item.get("price") or 0.0
+        price, price_source = extract_comp_price(item)
         raw_ship = item.get("shippingPrice") if item.get("shippingPrice") is not None else item.get("shipping")
-        price = float(raw_price) if raw_price else 0.0
-        ship = float(raw_ship) if raw_ship is not None else fallback_ship
+        ship = clean_float(raw_ship, default=fallback_ship)
 
-        sold_date_str = item.get("endedAt") or item.get("date") or item.get("soldDate") or ""
-        display_date = sold_date_str[:10] if sold_date_str else "N/A"
-
-        if sold_date_str:
-            try:
-                sold_dt = datetime.fromisoformat(sold_date_str[:10]).date()
-                if sold_dt >= cutoff_30d:
-                    sold_30d += 1
-            except ValueError:
-                pass
+        sold_date_str = item.get("endedAt") or item.get("soldDate") or item.get("date") or ""
+        sold_dt = parse_iso_date(sold_date_str)
+        display_date = sold_dt.strftime("%Y-%m-%d") if sold_dt else "N/A"
+        if sold_dt and sold_dt >= cutoff_30d:
+            sold_30d += 1
 
         if price > 0:
             comp_records.append({
                 "Date": display_date,
                 "Title": title,
+                "Price Source": price_source,
                 "Sold Price ($)": round(price, 2),
                 "Shipping ($)": round(ship, 2),
                 "Total ($)": round(price + ship, 2),
                 "URL": item.get("url") or item.get("itemWebUrl") or None,
             })
 
-    return comp_records[:max_comps], sold_30d
+    stats = data.get("stats") or data.get("summary") or {}
+    p25 = clean_float(stats.get("p25") or data.get("p25"))
+    p75 = clean_float(stats.get("p75") or data.get("p75"))
+    return comp_records[:max_comps], sold_30d, p25, p75
+
+def parse_psa_card_summary(raw_data):
+    """Defensively extracts gem rate, pop counts, grade pricing stats, and sample certs from /v1/psa/card."""
+    payload = raw_data.get("data", raw_data) if isinstance(raw_data, dict) else {}
+    pop_obj = payload.get("population") or payload.get("popReport") or payload.get("pop") or {}
+
+    def get_grade_pop(g_key):
+        for container in (pop_obj, payload.get("grades", {})):
+            if isinstance(container, dict) and g_key in container:
+                val = container[g_key]
+                if isinstance(val, dict):
+                    return clean_float(val.get("pop") or val.get("count") or val.get("population"))
+                return clean_float(val)
+        return None
+
+    pop_10 = get_grade_pop("10") or get_grade_pop("psa10") or get_grade_pop("PSA 10")
+    pop_9 = get_grade_pop("9") or get_grade_pop("psa9") or get_grade_pop("PSA 9")
+    total_pop = clean_float(
+        pop_obj.get("total") or payload.get("totalPop") or payload.get("totalGraded")
+    )
+    gem_rate = clean_float(
+        payload.get("gemRate") or pop_obj.get("gemRate") or payload.get("psa10GemRate")
+    )
+    # Normalize ratio (e.g., 0.42 -> 42.0%)
+    if gem_rate is not None and 0 < gem_rate <= 1.0:
+        gem_rate = gem_rate * 100.0
+    elif gem_rate is None and pop_10 is not None and total_pop and total_pop > 0:
+        gem_rate = (pop_10 / total_pop) * 100.0
+
+    # Grade-by-grade pricing rows
+    price_rows = []
+    psa10_est = None
+    psa9_est = None
+    raw_est = None
+
+    price_source = (
+        payload.get("prices") or payload.get("gradeStats") or payload.get("stats") or payload.get("grades")
+    )
+    if isinstance(price_source, dict):
+        for k, v in price_source.items():
+            if not isinstance(v, dict):
+                continue
+            avg_p = clean_float(v.get("average") or v.get("avg") or v.get("median"))
+            latest_p = clean_float(v.get("latest") or v.get("lastSale"))
+            min_p = clean_float(v.get("min") or v.get("low"))
+            max_p = clean_float(v.get("max") or v.get("high"))
+            cnt = clean_float(v.get("count") or v.get("salesCount") or v.get("sales"))
+            if any(x is not None for x in (avg_p, latest_p, min_p, max_p)):
+                price_rows.append({
+                    "Grade": str(k).upper(),
+                    "Latest ($)": latest_p,
+                    "Average ($)": avg_p,
+                    "Low ($)": min_p,
+                    "High ($)": max_p,
+                    "Sales": int(cnt) if cnt is not None else None,
+                })
+                key_norm = str(k).lower().replace(" ", "")
+                best_ref = avg_p or latest_p
+                if key_norm in ("10", "psa10") and best_ref:
+                    psa10_est = best_ref
+                elif key_norm in ("9", "psa9") and best_ref:
+                    psa9_est = best_ref
+                elif key_norm in ("raw", "ungraded") and best_ref:
+                    raw_est = best_ref
+
+    # Extract sample cert numbers from recent sales if included
+    sample_certs = []
+    recent_sales = payload.get("recentSales") or payload.get("sales") or []
+    if isinstance(recent_sales, list):
+        for s in recent_sales:
+            if not isinstance(s, dict):
+                continue
+            cert = s.get("certNumber") or s.get("cert") or s.get("certificateNumber")
+            if cert:
+                lbl = f"{cert} ({s.get('grader', 'PSA')} {s.get('grade', '')})".strip()
+                if lbl not in sample_certs:
+                    sample_certs.append(lbl)
+
+    return {
+        "gem_rate": round(gem_rate, 1) if gem_rate is not None else None,
+        "pop_10": int(pop_10) if pop_10 is not None else None,
+        "pop_9": int(pop_9) if pop_9 is not None else None,
+        "total_pop": int(total_pop) if total_pop is not None else None,
+        "price_rows": price_rows,
+        "psa10_est": psa10_est,
+        "psa9_est": psa9_est,
+        "raw_est": raw_est,
+        "sample_certs": sample_certs[:10],
+    }
 
 def parse_total_cost(item, fallback_ship):
-    price = float(item.get("price", {}).get("value", 0.0))
+    price = clean_float(item.get("price", {}).get("value"), 0.0)
     ship_opts = item.get("shippingOptions", [])
     if ship_opts and "shippingCost" in ship_opts[0]:
-        shipping = float(ship_opts[0]["shippingCost"].get("value", fallback_ship))
+        shipping = clean_float(ship_opts[0]["shippingCost"].get("value"), fallback_ship)
     else:
         shipping = fallback_ship
     return price, shipping, price + shipping
 
 def days_since_listed(creation_date_str):
-    if not creation_date_str:
+    dt = parse_iso_date(creation_date_str)
+    if not dt:
         return None
-    dt = datetime.fromisoformat(creation_date_str.replace("Z", "+00:00"))
     return (datetime.now(timezone.utc) - dt).days
 
-def is_off_peak_est(end_date_str):
-    """Checks if an auction ends between 2:00 AM and 7:00 AM EST."""
-    if not end_date_str:
-        return False
-    dt_utc = datetime.fromisoformat(end_date_str.replace("Z", "+00:00"))
-    dt_est = dt_utc - timedelta(hours=5)
-    return 2 <= dt_est.hour < 7
+def parse_auction_timing(end_date_str):
+    """Returns (hours_left, formatted_time_left, formatted_eastern_end, is_off_peak_et)."""
+    dt_utc = parse_iso_date(end_date_str)
+    if not dt_utc:
+        return None, "N/A", "N/A", False
+    now_utc = datetime.now(timezone.utc)
+    delta_secs = (dt_utc - now_utc).total_seconds()
+    hours_left = delta_secs / 3600.0
+
+    if delta_secs <= 0:
+        time_left_str = "Ended"
+    else:
+        total_mins = int(delta_secs // 60)
+        hrs, mins = divmod(total_mins, 60)
+        time_left_str = f"{hrs}h {mins}m" if hrs > 0 else f"{mins}m"
+
+    dt_et = dt_utc.astimezone(EASTERN_TZ)
+    et_str = dt_et.strftime("%b %d, %I:%M %p ET")
+    off_peak = 2 <= dt_et.hour < 7
+    return hours_left, time_left_str, et_str, off_peak
 
 # --- Main Input Section ---
 cond_col1, cond_col2 = st.columns([1.5, 2.5])
@@ -356,12 +661,12 @@ c_comp1, c_comp2 = st.columns([3, 2])
 with c_comp1:
     comps_input = st.text_input(
         f"Manual Sold Comps Override (Optional, up to last {MAX_COMPS} sales, comma-separated $)",
-        placeholder="Auto-filled if SoldComps key is set",
-        help=f"Leave blank to use SoldComps automatically, or paste up to {MAX_COMPS} recent sold totals manually."
+        placeholder="Auto-filled via CompSniper when key is set",
+        help=f"Leave blank to pull accepted Best Offer + sold comps from CompSniper automatically."
     )
 with c_comp2:
-    sold_30d_count = st.number_input(
-        "Manual 30-Day Sold Volume (Auto-updated w/ SoldComps)",
+    manual_sold_30d = st.number_input(
+        "Manual 30-Day Sold Volume (Auto-updated w/ CompSniper)",
         min_value=0, value=10, step=1
     )
 
@@ -370,8 +675,8 @@ fetch_watchers = st.checkbox(
     value=True
 )
 
-# --- Run Scanner ---
-if st.button("Scan eBay Market", type="primary"):
+# --- Main Scan Button (1 CompSniper Credit, stored in session_state) ---
+if st.button("Scan eBay Market (1 CompSniper Credit)", type="primary"):
     if not EBAY_APP_ID or not EBAY_CERT_ID:
         st.error("Please enter your eBay App ID and Cert ID in the sidebar.")
     elif not player_name or not set_name:
@@ -386,15 +691,19 @@ if st.button("Scan eBay Market", type="primary"):
             parallel_mode, specific_parallel, exclude_keywords, card_num=card_number
         )
         condition_label = target_grade if card_condition == "Graded" else "Raw (Ungraded)"
-        st.caption(f"Scanning **{condition_label}** | Query sent to APIs: `{base_query}`")
 
-        # 1. Get Last 5 Sold Comps (Auto via SoldComps or Manual Override)
         comp_records = []
-        if SOLDCOMPS_API_KEY and not comps_input.strip():
+        raw_scrape_json = None
+        sold_30d_count = manual_sold_30d
+        p25, p75 = None, None
+        scrape_warning = None
+
+        if COMPSNIPER_API_KEY and not comps_input.strip():
             try:
-                with st.spinner(f"Pulling & filtering last {MAX_COMPS} sold comps from SoldComps..."):
-                    comp_records, auto_sold_30d = fetch_sold_comps_auto(
-                        SOLDCOMPS_API_KEY, base_query, active_fallback_ship,
+                with st.spinner(f"Pulling last {MAX_COMPS} comps & accepted Best Offers from CompSniper..."):
+                    raw_scrape_json = fetch_compsniper_scrape_cached(COMPSNIPER_API_KEY, base_query)
+                    comp_records, auto_sold_30d, p25, p75 = parse_compsniper_scrape(
+                        raw_scrape_json, active_fallback_ship,
                         card_condition, target_grade, parallel_mode, specific_parallel,
                         exclude_keywords, exclude_numbered,
                         player=player_name, card_set=set_name, card_num=card_number,
@@ -403,59 +712,50 @@ if st.button("Scan eBay Market", type="primary"):
                     if auto_sold_30d > 0:
                         sold_30d_count = auto_sold_30d
             except Exception as e:
-                st.warning(f"SoldComps lookup failed ({e}). Falling back to manual comps.")
+                scrape_warning = f"CompSniper lookup failed ({e}). Falling back to manual comps if entered."
         elif comps_input.strip():
             try:
-                manual_vals = [float(x.strip().replace("$", "")) for x in comps_input.split(",") if x.strip()][:MAX_COMPS]
+                manual_vals = [
+                    float(x.strip().replace("$", ""))
+                    for x in comps_input.split(",") if x.strip()
+                ][:MAX_COMPS]
                 for idx, val in enumerate(manual_vals, start=1):
                     comp_records.append({
                         "Date": "Manual",
                         "Title": f"Manual Comp #{idx}",
+                        "Price Source": "Manual",
                         "Sold Price ($)": round(val, 2),
                         "Shipping ($)": 0.00,
                         "Total ($)": round(val, 2),
                         "URL": None,
                     })
             except ValueError:
-                st.error("Invalid format in Sold Comps. Use numbers separated by commas.")
+                st.error("Invalid format in Manual Sold Comps. Use numbers separated by commas.")
                 st.stop()
 
-        # Drop Highest & Lowest of Last 5 Sales and Tag Each Comp for Review Table
-        recent_comps = comp_records[:MAX_COMPS]
-        trimmed_totals = []
-        all_totals = [c["Total ($)"] for c in recent_comps]
-
-        if len(recent_comps) >= 3:
-            sorted_indices = sorted(range(len(recent_comps)), key=lambda i: recent_comps[i]["Total ($)"])
-            low_idx = sorted_indices[0]
-            high_idx = sorted_indices[-1]
-            for i, comp in enumerate(recent_comps):
+        # Pre-tag lowest and highest as unchecked initially (user can toggle freely afterwards)
+        initial_df_rows = []
+        if len(comp_records) >= 3:
+            sorted_idx = sorted(range(len(comp_records)), key=lambda i: comp_records[i]["Total ($)"])
+            low_idx, high_idx = sorted_idx[0], sorted_idx[-1]
+            for i, c in enumerate(comp_records):
                 if i == low_idx:
-                    comp["Status"] = "⬇️ Dropped (Low)"
+                    inc, note = False, "Auto-Drop: Low"
                 elif i == high_idx:
-                    comp["Status"] = "⬆️ Dropped (High)"
+                    inc, note = False, "Auto-Drop: High"
                 else:
-                    comp["Status"] = "✅ Included"
-                    trimmed_totals.append(comp["Total ($)"])
-            avg_comp = sum(trimmed_totals) / len(trimmed_totals)
-            median_comp = statistics.median(all_totals)
-        elif recent_comps:
-            for comp in recent_comps:
-                comp["Status"] = "✅ Included (Need 3+ to trim)"
-                trimmed_totals.append(comp["Total ($)"])
-            avg_comp = sum(trimmed_totals) / len(trimmed_totals)
-            median_comp = statistics.median(all_totals)
+                    inc, note = True, "Included"
+                initial_df_rows.append({"Include": inc, "Trim Note": note, **c})
         else:
-            avg_comp = 0.0
-            median_comp = 0.0
+            for c in comp_records:
+                initial_df_rows.append({"Include": True, "Trim Note": "Included (need 3+)", **c})
 
-        target_buy_price = avg_comp * (1 - discount_pct / 100.0) if avg_comp > 0 else 0.0
-
+        # Fetch live eBay Browse API data
         try:
-            with st.spinner("Connecting to eBay Browse API & scanning all 8 signals..."):
+            with st.spinner("Scanning live eBay listings, 24h auctions, cross-grades & broad titles..."):
                 token = get_ebay_oauth_token(EBAY_APP_ID, EBAY_CERT_ID)
 
-                # Active Buy It Now Listings
+                # Active BIN
                 bin_data = search_browse_api(
                     token, base_query, filter_str="buyingOptions:{FIXED_PRICE}", sort="newlyListed", limit=100
                 )
@@ -470,249 +770,671 @@ if st.button("Scan eBay Market", type="primary"):
                 ]
                 total_active = len(bin_items) if len(raw_bin_items) < 100 else bin_data.get("total", len(bin_items))
 
-                # Sell-Through Rate
-                str_pct = (sold_30d_count / total_active * 100) if total_active > 0 else 0.0
+                # Watcher counts (only for items with stale BO / casual seller flags initially; price flags also evaluated live)
+                watch_map = {}
+                if fetch_watchers:
+                    for it in bin_items:
+                        buying_opts = it.get("buyingOptions", [])
+                        age_days = days_since_listed(it.get("itemCreationDate"))
+                        is_stale_bo = ("BEST_OFFER" in buying_opts) and (age_days is not None and age_days >= stale_days_threshold)
+                        fb_score = it.get("seller", {}).get("feedbackScore", 9999)
+                        if is_stale_bo or fb_score <= casual_seller_max_fb:
+                            watch_map[it["itemId"]] = get_item_watch_count(token, it["itemId"])
 
-                # Top-Level KPI Row
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric(
-                    "Avg Comp (Excl. High/Low)",
-                    f"${avg_comp:.2f}" if avg_comp else "Not Set",
-                    f"Middle {len(trimmed_totals)} of {len(recent_comps)} sales" if len(recent_comps) >= 3 else None
+                # Single Auction API call covering 24h + Off-Peak/Low-Bid tabs
+                now_utc = datetime.now(timezone.utc)
+                max_auc_hours = max(24, int(auction_hours_left))
+                end_window = (now_utc + timedelta(hours=max_auc_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                auc_filter = f"buyingOptions:{{AUCTION}},itemEndDate:[..{end_window}]"
+                auc_data = search_browse_api(
+                    token, base_query, filter_str=auc_filter, sort="endingSoonest", limit=100
                 )
-                m2.metric("Median Comp", f"${median_comp:.2f}" if median_comp else "Not Set")
-                m3.metric(f"Target Buy ({discount_pct}% Off)", f"${target_buy_price:.2f}" if target_buy_price else "Not Set")
-                m4.metric("Sell-Through Rate", f"{str_pct:.1f}%", f"{sold_30d_count} sold / {total_active} active")
+                all_auc_items = [
+                    it for it in auc_data.get("itemSummaries", [])
+                    if matches_card_filter(
+                        it.get("title", ""), card_condition, target_grade, parallel_mode, specific_parallel,
+                        exclude_keywords, exclude_numbered,
+                        player=player_name, card_set=set_name, card_num=card_number
+                    )
+                ]
 
-                # --- Recent Sold Comps Review Table ---
-                st.subheader(f"🧾 Recent Sold Comps Review (Last {len(recent_comps)} Found)")
-                if recent_comps:
-                    df_comps = pd.DataFrame(recent_comps)[
-                        ["Status", "Date", "Title", "Sold Price ($)", "Shipping ($)", "Total ($)", "URL"]
+                # Cross-Grade & Raw Benchmarks
+                benchmark_targets = [
+                    ("Graded", "PSA 10"),
+                    ("Graded", "PSA 9"),
+                    ("Graded", "BGS 9.5"),
+                    ("Graded", "SGC 10"),
+                    ("Raw (Ungraded)", "")
+                ]
+                cross_grade_items = []
+                for b_cond, b_grade in benchmark_targets:
+                    if b_cond == card_condition and b_grade.lower() == target_grade.lower():
+                        continue
+                    b_query = build_search_query(
+                        player_name, set_name, b_cond, b_grade, parallel_mode, specific_parallel,
+                        exclude_keywords, card_num=card_number
+                    )
+                    b_data = search_browse_api(
+                        token, b_query, filter_str="buyingOptions:{FIXED_PRICE}", sort="price", limit=15
+                    )
+                    b_items = [
+                        it for it in b_data.get("itemSummaries", [])
+                        if matches_card_filter(
+                            it.get("title", ""), b_cond, b_grade, parallel_mode, specific_parallel,
+                            exclude_keywords, exclude_numbered,
+                            player=player_name, card_set=set_name, card_num=card_number
+                        )
                     ]
+                    if b_items:
+                        cross_grade_items.append({
+                            "cond": b_cond,
+                            "grade": b_grade,
+                            "label": b_grade if b_cond == "Graded" else "Raw (Ungraded)",
+                            "ship": default_slab_shipping if b_cond == "Graded" else default_raw_shipping,
+                            "item": b_items[0],
+                        })
+
+                # Broad Search / Missing Item Specifics
+                last_name = player_name.strip().split()[-1]
+                broad_query = build_search_query(
+                    last_name, "", card_condition, target_grade, parallel_mode, specific_parallel,
+                    exclude_keywords, card_num=card_number
+                )
+                broad_data = search_browse_api(
+                    token, broad_query, filter_str="buyingOptions:{FIXED_PRICE}", sort="newlyListed", limit=50
+                )
+                set_tokens = [t for t in set_name.lower().split() if not t.isdigit()]
+                set_keyword = set_tokens[0] if set_tokens else set_name.lower().split()[0]
+                broad_items = [
+                    it for it in broad_data.get("itemSummaries", [])
+                    if matches_card_filter(
+                        it.get("title", ""), card_condition, target_grade, parallel_mode, specific_parallel,
+                        exclude_keywords, exclude_numbered,
+                        player=player_name, card_set=set_name, card_num=card_number
+                    ) and (set_keyword not in it.get("title", "").lower() or len(it.get("title", "")) < 40)
+                ]
+
+                # Reset card-specific deep-dive data on new scan
+                st.session_state["psa_card_data"] = None
+                st.session_state["research_data"] = None
+                st.session_state["scan_results"] = {
+                    "scan_id": uuid.uuid4().hex[:8],
+                    "player_name": player_name.strip(),
+                    "set_name": set_name.strip(),
+                    "card_number": card_number.strip(),
+                    "card_condition": card_condition,
+                    "target_grade": target_grade,
+                    "condition_label": condition_label,
+                    "parallel_mode": parallel_mode,
+                    "specific_parallel": specific_parallel.strip(),
+                    "exclude_keywords": exclude_keywords,
+                    "exclude_numbered": exclude_numbered,
+                    "base_query": base_query,
+                    "active_fallback_ship": active_fallback_ship,
+                    "sold_30d_count": sold_30d_count,
+                    "total_active": total_active,
+                    "p25": p25,
+                    "p75": p75,
+                    "comp_rows": initial_df_rows,
+                    "raw_scrape_json": raw_scrape_json,
+                    "scrape_warning": scrape_warning,
+                    "bin_items": bin_items,
+                    "watch_map": watch_map,
+                    "all_auc_items": all_auc_items,
+                    "cross_grade_items": cross_grade_items,
+                    "broad_items": broad_items,
+                    "default_research_kw": build_research_keyword(
+                        player_name, set_name, card_number, card_condition, target_grade, parallel_mode, specific_parallel
+                    ),
+                }
+        except Exception as e:
+            st.error(f"Scan Error: {e}")
+
+# --- Render Persistent Scan Dashboard ---
+sr = st.session_state.get("scan_results")
+if sr:
+    st.divider()
+    st.caption(f"Showing **{sr['condition_label']}** | Query: `{sr['base_query']}`")
+    if sr["scrape_warning"]:
+        st.warning(sr["scrape_warning"])
+
+    # --- Interactive Comp Review Table (st.data_editor) ---
+    comp_rows = sr["comp_rows"]
+    st.subheader(f"🧾 Sold Comps Review & Checkboxes (Last {len(comp_rows)} Found — Uncheck Bad Comps)")
+
+    avg_total_comp = 0.0
+    avg_item_comp = 0.0
+    median_total_comp = 0.0
+    included_count = 0
+
+    if comp_rows:
+        base_comp_df = pd.DataFrame(comp_rows)[
+            ["Include", "Trim Note", "Date", "Price Source", "Title", "Sold Price ($)", "Shipping ($)", "Total ($)", "URL"]
+        ]
+        edited_df = st.data_editor(
+            base_comp_df,
+            key=f"comp_editor_{sr['scan_id']}",
+            column_config={
+                "Include": st.column_config.CheckboxColumn("Include?", default=True, help="Uncheck to exclude from comp average"),
+                "Sold Price ($)": st.column_config.NumberColumn(format="$%.2f"),
+                "Shipping ($)": st.column_config.NumberColumn(format="$%.2f"),
+                "Total ($)": st.column_config.NumberColumn(format="$%.2f"),
+                "URL": st.column_config.LinkColumn("eBay Link", display_text="View Sold"),
+            },
+            disabled=["Trim Note", "Date", "Price Source", "Title", "Sold Price ($)", "Shipping ($)", "Total ($)", "URL"],
+            hide_index=True,
+            use_container_width=True
+        )
+        included_df = edited_df[edited_df["Include"] == True]
+        included_count = len(included_df)
+        if included_count > 0:
+            avg_total_comp = float(included_df["Total ($)"].mean())
+            avg_item_comp = float(included_df["Sold Price ($)"].mean())
+            median_total_comp = float(included_df["Total ($)"].median())
+
+        if sr["raw_scrape_json"] is not None:
+            with st.expander("🔧 Raw CompSniper /v1/scrape JSON (Debug)"):
+                st.json(sr["raw_scrape_json"])
+    else:
+        st.info("No matching sold comps found. Paste manual comps above or adjust your exclusion keywords.")
+
+    # Fee & Target Calculations (resale exit uses avg_item_comp since buyer-paid shipping offsets postage)
+    target_buy_discount = avg_total_comp * (1 - discount_pct / 100.0) if avg_total_comp > 0 else 0.0
+    max_buy_margin = calc_max_buy_for_margin(
+        avg_item_comp, target_margin_pct, is_store=is_ebay_store, promoted_pct=promoted_pct
+    )
+    str_pct = (sr["sold_30d_count"] / sr["total_active"] * 100) if sr["total_active"] > 0 else 0.0
+
+    # Volatility read from p25/p75 if returned by CompSniper
+    volatility_text = "N/A"
+    if sr["p25"] and sr["p75"] and avg_total_comp > 0:
+        spread_pct = ((sr["p75"] - sr["p25"]) / (2 * avg_total_comp)) * 100
+        volatility_text = f"±{spread_pct:.1f}% (p25 ${sr['p25']:.0f} – p75 ${sr['p75']:.0f})"
+
+    # KPI Row
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric(
+        "Avg Comp (All-In)",
+        f"${avg_total_comp:.2f}" if avg_total_comp else "Not Set",
+        f"{included_count} of {len(comp_rows)} checked | Item ${avg_item_comp:.2f}" if comp_rows else None
+    )
+    m2.metric("Median Comp", f"${median_total_comp:.2f}" if median_total_comp else "Not Set")
+    m3.metric(
+        f"Max Buy ({target_margin_pct}% Net Margin)",
+        f"${max_buy_margin:.2f}" if avg_item_comp else "Not Set",
+        f"Discount target: ${target_buy_discount:.2f}" if target_buy_discount else None
+    )
+    m4.metric("Sell-Through Rate", f"{str_pct:.1f}%", f"{sr['sold_30d_count']} sold / {sr['total_active']} active")
+    m5.metric("Market Spread", volatility_text)
+
+    if avg_item_comp > 0:
+        fvf_ex, ord_ex, promo_ex = calc_ebay_fees(avg_item_comp, is_store=is_ebay_store, promoted_pct=promoted_pct)
+        st.caption(
+            f"Est. selling fees at ${avg_item_comp:.2f} item resale: "
+            f"FVF **${fvf_ex:.2f}** + Order Fee **${ord_ex:.2f}** + Promoted ({promoted_pct:.1f}%) **${promo_ex:.2f}** "
+            f"= **${fvf_ex + ord_ex + promo_ex:.2f}** total *(buyer-paid shipping assumed to cover postage; fees on buyer shipping/sales tax may add slightly)*"
+        )
+
+    # --- Dashboard Tabs ---
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+        "🎯 Buy It Now & Stale Best Offers",
+        "⏳ Auctions Ending in 24h",
+        "⏰ Off-Peak / Low-Bid Auctions",
+        "⚖️ Cross-Grade & Raw Spreads",
+        "🔍 Broad / Missing Specifics",
+        "📊 Gem Rate, Pop & 3Y History"
+    ])
+
+    # TAB 1: BIN Deals + Net Profit & Margin
+    with tab1:
+        rows = []
+        for item in sr["bin_items"]:
+            price, ship, total = parse_total_cost(item, sr["active_fallback_ship"])
+            buying_opts = item.get("buyingOptions", [])
+            has_bo = "BEST_OFFER" in buying_opts
+            age_days = days_since_listed(item.get("itemCreationDate"))
+            is_stale_bo = has_bo and (age_days is not None and age_days >= stale_days_threshold)
+
+            fb_score = item.get("seller", {}).get("feedbackScore", 9999)
+            is_casual = fb_score <= casual_seller_max_fb
+            is_price_deal = (target_buy_discount > 0 and total <= target_buy_discount)
+
+            net_profit, net_margin, _ = calc_flip_metrics(
+                total, avg_item_comp, is_store=is_ebay_store, promoted_pct=promoted_pct
+            )
+            meets_margin = (net_margin is not None and net_margin >= target_margin_pct)
+
+            flags = []
+            if meets_margin:
+                flags.append(f"💎 {target_margin_pct}%+ Margin")
+            elif is_price_deal:
+                flags.append("🔥 Under Target")
+            if is_stale_bo:
+                flags.append("📉 Stale Best Offer")
+            if is_casual:
+                flags.append("👤 Casual Seller")
+
+            watchers = sr["watch_map"].get(item["itemId"], "—")
+
+            rows.append({
+                "Signals": " | ".join(flags) if flags else "Standard",
+                "Title": item.get("title", ""),
+                "Buy + Ship ($)": round(total, 2),
+                "Net Profit ($)": net_profit,
+                "Net Margin (%)": net_margin,
+                "Best Offer": "✅" if has_bo else "❌",
+                "Days Listed": age_days if age_days is not None else "N/A",
+                "Watchers": watchers,
+                "Seller FB": fb_score,
+                "URL": item.get("itemWebUrl", "")
+            })
+
+        if rows:
+            df_bin = pd.DataFrame(rows).sort_values(by="Buy + Ship ($)")
+            st.dataframe(
+                df_bin,
+                column_config={
+                    "Buy + Ship ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Net Profit ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Net Margin (%)": st.column_config.NumberColumn(format="%.1f%%"),
+                    "URL": st.column_config.LinkColumn("eBay Link", display_text="Open Listing"),
+                },
+                hide_index=True,
+                use_container_width=True
+            )
+        else:
+            st.info(f"No active {sr['condition_label']} Buy It Now listings found matching this card and parallel.")
+
+    # TAB 2: Auctions Ending in Next 24h + Net Profit & Margin
+    with tab2:
+        auc_24h_rows = []
+        for item in sr["all_auc_items"]:
+            hrs_left, time_left_str, et_str, off_peak = parse_auction_timing(item.get("itemEndDate", ""))
+            if hrs_left is not None and 0 <= hrs_left <= 24:
+                _, _, total = parse_total_cost(item, sr["active_fallback_ship"])
+                bids = item.get("bidCount", 0)
+                pct_of_comp = round((total / avg_total_comp) * 100, 1) if avg_total_comp > 0 else None
+                net_profit, net_margin, _ = calc_flip_metrics(
+                    total, avg_item_comp, is_store=is_ebay_store, promoted_pct=promoted_pct
+                )
+
+                auc_flags = []
+                if net_margin is not None and net_margin >= target_margin_pct:
+                    auc_flags.append(f"💎 {target_margin_pct}%+ Margin")
+                elif target_buy_discount > 0 and total <= target_buy_discount:
+                    auc_flags.append("🔥 Under Target")
+                if off_peak:
+                    auc_flags.append("🌙 Off-Peak")
+                if bids <= max_auction_bids:
+                    auc_flags.append("👀 Low Bids")
+
+                auc_24h_rows.append({
+                    "Signals": " | ".join(auc_flags) if auc_flags else "Standard",
+                    "Time Left": time_left_str,
+                    "Title": item.get("title", ""),
+                    "Bid + Ship ($)": round(total, 2),
+                    "Est. Profit ($)": net_profit,
+                    "Net Margin (%)": net_margin,
+                    "% of Comp": pct_of_comp,
+                    "Bids": bids,
+                    "Ends (ET)": et_str,
+                    "URL": item.get("itemWebUrl", "")
+                })
+
+        if auc_24h_rows:
+            st.dataframe(
+                pd.DataFrame(auc_24h_rows),
+                column_config={
+                    "Bid + Ship ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Est. Profit ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Net Margin (%)": st.column_config.NumberColumn(format="%.1f%%"),
+                    "% of Comp": st.column_config.NumberColumn(format="%.1f%%"),
+                    "URL": st.column_config.LinkColumn("eBay Link", display_text="Open Auction"),
+                },
+                hide_index=True,
+                use_container_width=True
+            )
+        else:
+            st.info(f"No {sr['condition_label']} auctions ending within the next 24 hours.")
+
+    # TAB 3: Off-Peak / Low-Bid Auctions
+    with tab3:
+        auc_rows = []
+        for item in sr["all_auc_items"]:
+            bids = item.get("bidCount", 0)
+            hrs_left, time_left_str, et_str, off_peak = parse_auction_timing(item.get("itemEndDate", ""))
+            if hrs_left is not None and 0 <= hrs_left <= auction_hours_left and bids <= max_auction_bids:
+                _, _, total = parse_total_cost(item, sr["active_fallback_ship"])
+                net_profit, net_margin, _ = calc_flip_metrics(
+                    total, avg_item_comp, is_store=is_ebay_store, promoted_pct=promoted_pct
+                )
+                auc_rows.append({
+                    "Off-Peak (2–7 AM ET)": "🌙 Yes" if off_peak else "No",
+                    "Time Left": time_left_str,
+                    "Title": item.get("title", ""),
+                    "Bid + Ship ($)": round(total, 2),
+                    "Est. Profit ($)": net_profit,
+                    "Net Margin (%)": net_margin,
+                    "Bids": bids,
+                    "Ends (ET)": et_str,
+                    "URL": item.get("itemWebUrl", "")
+                })
+
+        if auc_rows:
+            st.dataframe(
+                pd.DataFrame(auc_rows),
+                column_config={
+                    "Bid + Ship ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Est. Profit ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Net Margin (%)": st.column_config.NumberColumn(format="%.1f%%"),
+                    "URL": st.column_config.LinkColumn("eBay Link", display_text="Open Auction"),
+                },
+                hide_index=True,
+                use_container_width=True
+            )
+        else:
+            st.info(f"No low-bid {sr['condition_label']} auctions ending within {auction_hours_left} hours.")
+
+    # TAB 4: Cross-Grade & Raw Spreads
+    with tab4:
+        spread_rows = []
+        for entry in sr["cross_grade_items"]:
+            _, _, lowest_total = parse_total_cost(entry["item"], entry["ship"])
+            if avg_total_comp > 0:
+                diff = (
+                    (lowest_total - avg_total_comp)
+                    if sr["card_condition"] == "Raw (Ungraded)"
+                    else (avg_total_comp - lowest_total)
+                )
+                diff_display = round(diff, 2)
+            else:
+                diff_display = None
+
+            spread_col = (
+                "Upside vs Raw Comp ($)"
+                if sr["card_condition"] == "Raw (Ungraded)"
+                else f"Savings vs {sr['condition_label']} Comp ($)"
+            )
+            spread_rows.append({
+                "Condition / Grade": entry["label"],
+                "Lowest BIN + Ship ($)": round(lowest_total, 2),
+                spread_col: diff_display,
+                "Top Listing": entry["item"].get("title", ""),
+                "URL": entry["item"].get("itemWebUrl", "")
+            })
+        if spread_rows:
+            st.dataframe(
+                pd.DataFrame(spread_rows),
+                column_config={
+                    "Lowest BIN + Ship ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "URL": st.column_config.LinkColumn("eBay Link", display_text="Open Listing"),
+                },
+                hide_index=True,
+                use_container_width=True
+            )
+        else:
+            st.info("No comparable cross-grade or raw listings found for this card and parallel.")
+
+    # TAB 5: Broad Search / Missing Item Specifics
+    with tab5:
+        broad_rows = []
+        for item in sr["broad_items"]:
+            _, _, total = parse_total_cost(item, sr["active_fallback_ship"])
+            net_profit, net_margin, _ = calc_flip_metrics(
+                total, avg_item_comp, is_store=is_ebay_store, promoted_pct=promoted_pct
+            )
+            broad_rows.append({
+                "Title": item.get("title", ""),
+                "Buy + Ship ($)": round(total, 2),
+                "Est. Profit ($)": net_profit,
+                "Net Margin (%)": net_margin,
+                "Reason Flagged": "Missing Set Keyword / Short Title",
+                "URL": item.get("itemWebUrl", "")
+            })
+        if broad_rows:
+            st.dataframe(
+                pd.DataFrame(broad_rows),
+                column_config={
+                    "Buy + Ship ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Est. Profit ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Net Margin (%)": st.column_config.NumberColumn(format="%.1f%%"),
+                    "URL": st.column_config.LinkColumn("eBay Link", display_text="Open Listing"),
+                },
+                hide_index=True,
+                use_container_width=True
+            )
+        else:
+            st.info(f"No poorly titled or missing-specifics {sr['condition_label']} listings flagged.")
+
+    # TAB 6: On-Demand Gem Rate, Pop Report, Grading EV & 3-Year Price History
+    with tab6:
+        st.caption("Each button below spends **1 CompSniper credit** only when clicked and caches the result for 1 hour.")
+        g_col, r_col = st.columns(2)
+
+        # --- Left Half: PSA Gem Rate, Pop Report & Grading EV ---
+        with g_col:
+            st.markdown("### 🏆 PSA Gem Rate, Pop Report & Grading EV")
+            default_psa_q = " ".join(
+                p for p in [sr["set_name"], sr["player_name"], sr["card_number"], sr["specific_parallel"]] if p
+            )
+            psa_q_input = st.text_input("PSA Card Search Query", value=default_psa_q, key=f"psa_q_{sr['scan_id']}")
+            psa_spec_id = st.text_input(
+                "Optional PSA Spec ID (exact match)",
+                placeholder="e.g., 1234567 — overrides text query if filled",
+                key=f"psa_spec_{sr['scan_id']}"
+            )
+            if st.button("Pull PSA Gem Rate & Pop (1 Credit)", key="btn_psa_card"):
+                if not COMPSNIPER_API_KEY:
+                    st.error("Add your COMPSNIPER_API_KEY in the sidebar or Streamlit Secrets first.")
+                else:
+                    try:
+                        with st.spinner("Fetching /v1/psa/card (timeRange=0)..."):
+                            raw_psa = fetch_compsniper_psa_card_cached(COMPSNIPER_API_KEY, psa_q_input, psa_spec_id)
+                            st.session_state["psa_card_data"] = raw_psa
+                    except Exception as e:
+                        st.error(str(e))
+
+            raw_psa = st.session_state.get("psa_card_data")
+            if raw_psa is not None:
+                parsed = parse_psa_card_summary(raw_psa)
+                k1, k2, k3, k4 = st.columns(4)
+                k1.metric("Gem Rate", f"{parsed['gem_rate']:.1f}%" if parsed["gem_rate"] is not None else "N/A")
+                k2.metric("PSA 10 Pop", f"{parsed['pop_10']:,}" if parsed["pop_10"] is not None else "N/A")
+                k3.metric("PSA 9 Pop", f"{parsed['pop_9']:,}" if parsed["pop_9"] is not None else "N/A")
+                k4.metric("Total Graded", f"{parsed['total_pop']:,}" if parsed["total_pop"] is not None else "N/A")
+
+                if parsed["price_rows"]:
                     st.dataframe(
-                        df_comps,
+                        pd.DataFrame(parsed["price_rows"]),
                         column_config={
-                            "Sold Price ($)": st.column_config.NumberColumn(format="$%.2f"),
-                            "Shipping ($)": st.column_config.NumberColumn(format="$%.2f"),
-                            "Total ($)": st.column_config.NumberColumn(format="$%.2f"),
-                            "URL": st.column_config.LinkColumn("eBay Link", display_text="View Sold"),
+                            "Latest ($)": st.column_config.NumberColumn(format="$%.2f"),
+                            "Average ($)": st.column_config.NumberColumn(format="$%.2f"),
+                            "Low ($)": st.column_config.NumberColumn(format="$%.2f"),
+                            "High ($)": st.column_config.NumberColumn(format="$%.2f"),
                         },
                         hide_index=True,
                         use_container_width=True
                     )
+
+                # Interactive Grading EV Calculator (assumes PSA 9 or 10 outcome)
+                st.markdown("#### 🧮 Raw-to-Graded EV Calculator")
+                ev_c1, ev_c2, ev_c3, ev_c4 = st.columns(4)
+                with ev_c1:
+                    ev_gem = st.number_input(
+                        "Gem Rate (%)", value=float(parsed["gem_rate"] or 45.0), min_value=0.0, max_value=100.0, step=1.0
+                    )
+                with ev_c2:
+                    ev_psa10 = st.number_input("Est. PSA 10 Sale ($)", value=float(parsed["psa10_est"] or 0.0), min_value=0.0, step=5.0)
+                with ev_c3:
+                    ev_psa9 = st.number_input("Est. PSA 9 Sale ($)", value=float(parsed["psa9_est"] or 0.0), min_value=0.0, step=5.0)
+                with ev_c4:
+                    default_raw_cost = avg_total_comp if sr["card_condition"] == "Raw (Ungraded)" and avg_total_comp > 0 else float(parsed["raw_est"] or 0.0)
+                    ev_raw_cost = st.number_input("Raw Buy Cost ($)", value=float(round(default_raw_cost, 2)), min_value=0.0, step=1.0)
+
+                if ev_psa10 > 0 or ev_psa9 > 0:
+                    _, _, net10 = calc_flip_metrics(0.0, ev_psa10, is_store=is_ebay_store, promoted_pct=promoted_pct)
+                    _, _, net9 = calc_flip_metrics(0.0, ev_psa9, is_store=is_ebay_store, promoted_pct=promoted_pct)
+                    gr = ev_gem / 100.0
+                    grading_ev_after_fee = (gr * net10) + ((1 - gr) * net9) - psa_grading_fee
+                    expected_profit = grading_ev_after_fee - ev_raw_cost
+                    st.success(
+                        f"**Net Value After Grading Fee (${psa_grading_fee:.2f}):** ${grading_ev_after_fee:.2f} "
+                        f"| **Est. Profit vs ${ev_raw_cost:.2f} Raw Cost:** ${expected_profit:.2f} "
+                        f"*(simplified 2-outcome PSA 10 / PSA 9 model; PSA 8 or lower reduces real EV)*"
+                    )
+
+                if parsed["sample_certs"]:
+                    st.caption("Recent certs seen in PSA response (copy into Card Ladder Lookup below): " + ", ".join(parsed["sample_certs"]))
+
+                with st.expander("🔧 Raw /v1/psa/card JSON (Debug)"):
+                    st.json(raw_psa)
+
+        # --- Right Half: 3-Year Price History & High/Low Chart ---
+        with r_col:
+            st.markdown("### 📈 3-Year Sold History & High/Low Chart")
+            research_kw = st.text_input(
+                "Short Research Keyword (eBay requires every word in title)",
+                value=sr["default_research_kw"],
+                key=f"res_kw_{sr['scan_id']}",
+                help="Keep this short with NO negative '-' terms so titles aren't dropped."
+            )
+            apply_filter_3y = st.checkbox(
+                "Apply current card # & parallel filter to 3Y chart",
+                value=True,
+                key=f"res_filt_{sr['scan_id']}"
+            )
+            if st.button("Load 3-Year Price Chart (1 Credit)", key="btn_research"):
+                if not COMPSNIPER_API_KEY:
+                    st.error("Add your COMPSNIPER_API_KEY in the sidebar or Streamlit Secrets first.")
                 else:
-                    st.info("No matching sold comps found. Enter manual comps above or adjust your exclusion keywords.")
+                    try:
+                        with st.spinner("Fetching /v1/research/sold (singleUnitOnly=true)..."):
+                            raw_res = fetch_compsniper_research_cached(COMPSNIPER_API_KEY, research_kw)
+                            st.session_state["research_data"] = raw_res
+                    except Exception as e:
+                        st.error(str(e))
 
-                # --- Tabs for All 8 Metrics ---
-                tab1, tab2, tab3, tab4 = st.tabs([
-                    "🎯 Buy It Now & Stale Best Offers",
-                    "⏰ Off-Peak / Low-Bid Auctions",
-                    "⚖️ Cross-Grade & Raw Spreads",
-                    "🔍 Broad / Missing Specifics"
-                ])
-
-                # TAB 1: BIN Deals, Best Offer + Stale Inventory, Watchers, Casual Sellers
-                with tab1:
-                    rows = []
-                    for item in bin_items:
-                        price, ship, total = parse_total_cost(item, active_fallback_ship)
-                        buying_opts = item.get("buyingOptions", [])
-                        has_bo = "BEST_OFFER" in buying_opts
-                        age_days = days_since_listed(item.get("itemCreationDate"))
-                        is_stale_bo = has_bo and (age_days is not None and age_days >= stale_days_threshold)
-
-                        fb_score = item.get("seller", {}).get("feedbackScore", 9999)
-                        is_casual = fb_score <= casual_seller_max_fb
-                        is_price_deal = (target_buy_price > 0 and total <= target_buy_price)
-
-                        flags = []
-                        if is_price_deal:
-                            flags.append("🔥 Under Target")
-                        if is_stale_bo:
-                            flags.append("📉 Stale Best Offer")
-                        if is_casual:
-                            flags.append("👤 Casual Seller")
-
-                        watchers = "—"
-                        if fetch_watchers and flags:
-                            watchers = get_item_watch_count(token, item["itemId"])
-
-                        rows.append({
-                            "Signals": " | ".join(flags) if flags else "Standard",
-                            "Title": item.get("title", ""),
-                            "Total ($)": round(total, 2),
-                            "Best Offer": "✅" if has_bo else "❌",
-                            "Days Listed": age_days if age_days is not None else "N/A",
-                            "Watchers": watchers,
-                            "Seller FB": fb_score,
-                            "URL": item.get("itemWebUrl", "")
+            raw_res = st.session_state.get("research_data")
+            if raw_res is not None:
+                res_items = raw_res.get("items") or raw_res.get("results") or raw_res.get("sales") or []
+                hist_rows = []
+                for it in res_items:
+                    title = it.get("title", "")
+                    if apply_filter_3y and not matches_card_filter(
+                        title, sr["card_condition"], sr["target_grade"],
+                        sr["parallel_mode"], sr["specific_parallel"],
+                        sr["exclude_keywords"], sr["exclude_numbered"],
+                        player=sr["player_name"], card_set=sr["set_name"], card_num=sr["card_number"]
+                    ):
+                        continue
+                    price, p_src = extract_comp_price(it)
+                    dt = parse_iso_date(it.get("endedAt") or it.get("soldDate") or it.get("date"))
+                    if price > 0 and dt:
+                        hist_rows.append({
+                            "Date": dt.date(),
+                            "Price ($)": round(price, 2),
+                            "Source": p_src,
+                            "Title": title,
                         })
 
-                    if rows:
-                        df_bin = pd.DataFrame(rows).sort_values(by="Total ($)")
+                if hist_rows:
+                    df_hist = pd.DataFrame(hist_rows).sort_values("Date")
+                    hi = float(df_hist["Price ($)"].max())
+                    lo = float(df_hist["Price ($)"].min())
+                    med = float(df_hist["Price ($)"].median())
+                    cur_ref = avg_item_comp if avg_item_comp > 0 else float(df_hist["Price ($)"].iloc[-1])
+
+                    pct_below_hi = ((hi - cur_ref) / hi * 100) if hi > 0 else 0.0
+                    pct_above_lo = ((cur_ref - lo) / lo * 100) if lo > 0 else 0.0
+
+                    h1, h2, h3, h4 = st.columns(4)
+                    h1.metric("3Y High", f"${hi:.2f}", f"-{pct_below_hi:.1f}% vs current" if cur_ref else None)
+                    h2.metric("3Y Low", f"${lo:.2f}", f"+{pct_above_lo:.1f}% vs current" if cur_ref else None)
+                    h3.metric("3Y Median", f"${med:.2f}")
+                    h4.metric("Sales Plotted", len(df_hist))
+
+                    chart_df = df_hist.groupby("Date", as_index=False)["Price ($)"].mean().set_index("Date")
+                    st.line_chart(chart_df)
+
+                    with st.expander(f"View {len(df_hist)} Historical Sales"):
                         st.dataframe(
-                            df_bin,
-                            column_config={
-                                "Total ($)": st.column_config.NumberColumn(format="$%.2f"),
-                                "URL": st.column_config.LinkColumn("eBay Link", display_text="Open Listing"),
-                            },
+                            df_hist.sort_values("Date", ascending=False),
+                            column_config={"Price ($)": st.column_config.NumberColumn(format="$%.2f")},
                             hide_index=True,
                             use_container_width=True
                         )
-                    else:
-                        st.info(f"No active {condition_label} Buy It Now listings found matching this card and parallel.")
+                else:
+                    st.info("No matching sales remained after filtering. Try shortening the keyword or unchecking the parallel filter.")
 
-                # TAB 2: Off-Peak Auctions with Low Bids
-                with tab2:
-                    now_utc = datetime.now(timezone.utc)
-                    end_window = (now_utc + timedelta(hours=auction_hours_left)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    auc_filter = f"buyingOptions:{{AUCTION}},itemEndDate:[..{end_window}]"
-                    auc_data = search_browse_api(token, base_query, filter_str=auc_filter, sort="endingSoonest", limit=50)
-                    auc_items = [
-                        it for it in auc_data.get("itemSummaries", [])
-                        if matches_card_filter(
-                            it.get("title", ""), card_condition, target_grade, parallel_mode, specific_parallel,
-                            exclude_keywords, exclude_numbered,
-                            player=player_name, card_set=set_name, card_num=card_number
-                        )
-                    ]
+                with st.expander("🔧 Raw /v1/research/sold JSON (Debug)"):
+                    st.json(raw_res)
 
-                    auc_rows = []
-                    for item in auc_items:
-                        bids = item.get("bidCount", 0)
-                        if bids <= max_auction_bids:
-                            _, _, total = parse_total_cost(item, active_fallback_ship)
-                            end_str = item.get("itemEndDate", "")
-                            off_peak = is_off_peak_est(end_str)
-                            auc_rows.append({
-                                "Off-Peak (2–7 AM EST)": "🌙 Yes" if off_peak else "No",
-                                "Title": item.get("title", ""),
-                                "Current Bid + Ship ($)": round(total, 2),
-                                "Bids": bids,
-                                "Ends (UTC)": end_str,
-                                "URL": item.get("itemWebUrl", "")
-                            })
+# --- Standalone Card Ladder CL Value & Cert Lookup (Works With or Without a Scan) ---
+st.divider()
+st.subheader("🪪 Card Ladder CL Value & Slab Cert Lookup (On-Demand)")
+st.caption("Look up any slab anytime—each selected endpoint costs **1 CompSniper credit** and is cached for 1 hour.")
 
-                    if auc_rows:
-                        st.dataframe(
-                            pd.DataFrame(auc_rows),
-                            column_config={
-                                "Current Bid + Ship ($)": st.column_config.NumberColumn(format="$%.2f"),
-                                "URL": st.column_config.LinkColumn("eBay Link", display_text="Open Auction"),
-                            },
-                            hide_index=True,
-                            use_container_width=True
-                        )
-                    else:
-                        st.info(f"No low-bid {condition_label} auctions ending within {auction_hours_left} hours.")
+cl_c1, cl_c2, cl_c3, cl_c4 = st.columns([2, 1.2, 1.6, 1.6])
+with cl_c1:
+    cert_input = st.text_input("Certification Number", placeholder="e.g., 85123456").strip()
+with cl_c2:
+    cert_grader = st.selectbox("Grader", ["PSA", "BGS", "CGC", "SGC"], index=0)
+with cl_c3:
+    do_cardladder = st.checkbox("Card Ladder CL Value (1 cr)", value=True)
+with cl_c4:
+    do_psa_cert = st.checkbox("PSA Cert & Pop Higher (1 cr)", value=(cert_grader == "PSA"), disabled=(cert_grader != "PSA"))
 
-                # TAB 3: Cross-Grade & Raw Spreads
-                with tab3:
-                    benchmark_targets = [
-                        ("Graded", "PSA 10"),
-                        ("Graded", "PSA 9"),
-                        ("Graded", "BGS 9.5"),
-                        ("Graded", "SGC 10"),
-                        ("Raw (Ungraded)", "")
-                    ]
-                    spread_rows = []
-                    for b_cond, b_grade in benchmark_targets:
-                        if b_cond == card_condition and b_grade.lower() == target_grade.lower():
-                            continue
-
-                        b_label = b_grade if b_cond == "Graded" else "Raw (Ungraded)"
-                        b_ship = default_slab_shipping if b_cond == "Graded" else default_raw_shipping
-                        b_query = build_search_query(
-                            player_name, set_name, b_cond, b_grade, parallel_mode, specific_parallel,
-                            exclude_keywords, card_num=card_number
-                        )
-                        b_data = search_browse_api(
-                            token, b_query, filter_str="buyingOptions:{FIXED_PRICE}", sort="price", limit=15
-                        )
-                        b_items = [
-                            it for it in b_data.get("itemSummaries", [])
-                            if matches_card_filter(
-                                it.get("title", ""), b_cond, b_grade, parallel_mode, specific_parallel,
-                                exclude_keywords, exclude_numbered,
-                                player=player_name, card_set=set_name, card_num=card_number
-                            )
-                        ]
-                        if b_items:
-                            _, _, lowest_total = parse_total_cost(b_items[0], b_ship)
-                            if avg_comp > 0:
-                                diff = (lowest_total - avg_comp) if card_condition == "Raw (Ungraded)" else (avg_comp - lowest_total)
-                                diff_display = round(diff, 2)
-                            else:
-                                diff_display = "Set Comps"
-
-                            spread_col_name = (
-                                "Upside vs Raw Avg Comp ($)"
-                                if card_condition == "Raw (Ungraded)"
-                                else f"Discount vs {condition_label} Avg Comp ($)"
-                            )
-                            spread_rows.append({
-                                "Condition / Grade": b_label,
-                                "Lowest BIN + Ship ($)": round(lowest_total, 2),
-                                spread_col_name: diff_display,
-                                "Top Listing": b_items[0].get("title", ""),
-                                "URL": b_items[0].get("itemWebUrl", "")
-                            })
-                    if spread_rows:
-                        st.dataframe(
-                            pd.DataFrame(spread_rows),
-                            column_config={
-                                "Lowest BIN + Ship ($)": st.column_config.NumberColumn(format="$%.2f"),
-                                "URL": st.column_config.LinkColumn("eBay Link", display_text="Open Listing"),
-                            },
-                            hide_index=True,
-                            use_container_width=True
-                        )
-                    else:
-                        st.info("No comparable cross-grade or raw listings found for this card and parallel.")
-
-                # TAB 4: Broad Search / Missing Item Specifics
-                with tab4:
-                    last_name = player_name.strip().split()[-1]
-                    broad_query = build_search_query(
-                        last_name, "", card_condition, target_grade, parallel_mode, specific_parallel,
-                        exclude_keywords, card_num=card_number
+if st.button("Run Cert Lookup", key="btn_cert_lookup"):
+    if not COMPSNIPER_API_KEY:
+        st.error("Add your COMPSNIPER_API_KEY in the sidebar or Streamlit Secrets first.")
+    elif not cert_input:
+        st.warning("Enter a Certification Number first.")
+    else:
+        results = {}
+        if do_cardladder:
+            try:
+                with st.spinner("Fetching /v1/cardladder/cert..."):
+                    results["cardladder"] = fetch_compsniper_cardladder_cert_cached(
+                        COMPSNIPER_API_KEY, cert_input, cert_grader
                     )
-                    broad_data = search_browse_api(
-                        token, broad_query, filter_str="buyingOptions:{FIXED_PRICE}", sort="newlyListed", limit=50
-                    )
-                    broad_rows = []
-                    set_tokens = [t for t in set_name.lower().split() if not t.isdigit()]
-                    set_keyword = set_tokens[0] if set_tokens else set_name.lower().split()[0]
+            except Exception as e:
+                results["cardladder_error"] = str(e)
+        if do_psa_cert and cert_grader == "PSA":
+            try:
+                with st.spinner("Fetching /v1/psa/cert..."):
+                    results["psa_cert"] = fetch_compsniper_psa_cert_cached(COMPSNIPER_API_KEY, cert_input)
+            except Exception as e:
+                results["psa_cert_error"] = str(e)
+        st.session_state["cert_lookup_data"] = results
 
-                    for item in broad_data.get("itemSummaries", []):
-                        title = item.get("title", "")
-                        if not matches_card_filter(
-                            title, card_condition, target_grade, parallel_mode, specific_parallel,
-                            exclude_keywords, exclude_numbered,
-                            player=player_name, card_set=set_name, card_num=card_number
-                        ):
-                            continue
-                        if set_keyword not in title.lower() or len(title) < 40:
-                            _, _, total = parse_total_cost(item, active_fallback_ship)
-                            broad_rows.append({
-                                "Title": title,
-                                "Total ($)": round(total, 2),
-                                "Reason Flagged": "Missing Set Keyword / Short Title",
-                                "URL": item.get("itemWebUrl", "")
-                            })
-                    if broad_rows:
-                        st.dataframe(
-                            pd.DataFrame(broad_rows),
-                            column_config={
-                                "Total ($)": st.column_config.NumberColumn(format="$%.2f"),
-                                "URL": st.column_config.LinkColumn("eBay Link", display_text="Open Listing"),
-                            },
-                            hide_index=True,
-                            use_container_width=True
-                        )
-                    else:
-                        st.info(f"No poorly titled or missing-specifics {condition_label} listings flagged.")
+cert_data = st.session_state.get("cert_lookup_data")
+if cert_data:
+    res_l, res_r = st.columns(2)
+    with res_l:
+        if "cardladder_error" in cert_data:
+            st.error(cert_data["cardladder_error"])
+        elif "cardladder" in cert_data:
+            cl_raw = cert_data["cardladder"]
+            cl_payload = cl_raw.get("data", cl_raw) if isinstance(cl_raw, dict) else {}
+            cl_val = clean_float(
+                cl_payload.get("value") or cl_payload.get("clValue") or cl_payload.get("estimatedValue")
+            )
+            st.markdown("#### Card Ladder Result")
+            if cl_val is not None:
+                st.metric("Card Ladder CL Value", f"${cl_val:.2f}")
+            with st.expander("View Full Card Ladder JSON", expanded=(cl_val is None)):
+                st.json(cl_raw)
 
-        except Exception as e:
-            st.error(f"eBay API Error: {e}")
+    with res_r:
+        if "psa_cert_error" in cert_data:
+            st.error(cert_data["psa_cert_error"])
+        elif "psa_cert" in cert_data:
+            pc_raw = cert_data["psa_cert"]
+            pc = pc_raw.get("data", pc_raw) if isinstance(pc_raw, dict) else {}
+            st.markdown("#### PSA Cert Verification")
+            pc1, pc2, pc3 = st.columns(3)
+            pc1.metric("Grade", str(pc.get("grade") or pc.get("cardGrade") or "See JSON"))
+            pc2.metric("Pop", str(pc.get("totalPopulation") or pc.get("population") or "See JSON"))
+            pc3.metric("Pop Higher", str(pc.get("populationHigher") or pc.get("popHigher") or "See JSON"))
+            with st.expander("View Full PSA Cert JSON"):
+                st.json(pc_raw)
