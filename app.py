@@ -2,7 +2,6 @@ import streamlit as st
 import pandas as pd
 import requests
 import base64
-import statistics
 import re
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -50,12 +49,19 @@ for state_key in ("scan_results", "psa_card_data", "research_data", "cert_lookup
         st.session_state[state_key] = None
 
 # --- Generic Safe Parsing Helpers ---
+def first_not_none(*values):
+    """Returns the first argument that is not None (preserving valid 0 / 0.0 values)."""
+    for v in values:
+        if v is not None:
+            return v
+    return None
+
 def clean_float(val, default=None):
     """Safely parses numbers, '$1,234.50' strings, or {'value': ...} dicts."""
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return default
     if isinstance(val, dict):
-        return clean_float(val.get("value") or val.get("amount"), default)
+        return clean_float(first_not_none(val.get("value"), val.get("amount")), default)
     if isinstance(val, (int, float)):
         return float(val)
     if isinstance(val, str):
@@ -396,24 +402,33 @@ def fetch_compsniper_scrape_cached(api_key, search_query):
 def fetch_compsniper_psa_card_cached(api_key, query_text="", spec_id=""):
     """
     On-demand PSA Gem Rate & Pop Report: GET /v1/psa/card (1 credit, timeRange=0).
-    Uses specId when provided; otherwise sends keyword query.
+    Uses specId when provided; otherwise sends required 'keyword' parameter.
     """
     if spec_id and spec_id.strip():
-        params = {"specId": spec_id.strip(), "timeRange": "0"}
+        params = {"specId": spec_id.strip(), "timeRange": "0", "count": "20"}
     else:
-        params = {"q": query_text.strip(), "timeRange": "0"}
+        params = {"keyword": query_text.strip(), "timeRange": "0", "count": "20"}
     return compsniper_get(api_key, "/v1/psa/card", params, timeout=25)
 
 @st.cache_data(ttl=3600)
 def fetch_compsniper_research_cached(api_key, keyword):
     """
     On-demand 3-Year Sold History: GET /v1/research/sold (1 credit, singleUnitOnly=true).
+    Uses 1,094 days back so leap years typically do not trigger the 3-year cutoff error.
     """
+    today_utc = datetime.now(timezone.utc).date()
+    start_date = (today_utc - timedelta(days=1094)).strftime("%Y-%m-%d")
+    end_date = today_utc.strftime("%Y-%m-%d")
     params = {
         "keyword": keyword.strip(),
+        "startDate": start_date,
+        "endDate": end_date,
+        "sort": "lastSoldDescending",
+        "limit": "50",
         "singleUnitOnly": "true",
+        "relevance": "true",
     }
-    return compsniper_get(api_key, "/v1/research/sold", params, timeout=30)
+    return compsniper_get(api_key, "/v1/research/sold", params, timeout=60)
 
 @st.cache_data(ttl=3600)
 def fetch_compsniper_cardladder_cert_cached(api_key, cert_num, grader):
@@ -432,7 +447,10 @@ def parse_compsniper_scrape(
     exclude_csv, exclude_numbered, player="", card_set="", card_num="", max_comps=MAX_COMPS
 ):
     """Filters /v1/scrape results into comp records, 30-day volume, and p25/p75 volatility stats."""
-    items = data.get("items") or data.get("results") or data.get("listings") or []
+    payload = data.get("data", data) if isinstance(data, dict) else {}
+    if not isinstance(payload, dict):
+        payload = {}
+    items = payload.get("items") or payload.get("results") or payload.get("listings") or []
     comp_records = []
     sold_30d = 0
     cutoff_30d = datetime.now(timezone.utc) - timedelta(days=30)
@@ -466,85 +484,136 @@ def parse_compsniper_scrape(
                 "URL": item.get("url") or item.get("itemWebUrl") or None,
             })
 
-    stats = data.get("stats") or data.get("summary") or {}
-    p25 = clean_float(stats.get("p25") or data.get("p25"))
-    p75 = clean_float(stats.get("p75") or data.get("p75"))
+    stats = payload.get("stats") or payload.get("summary") or {}
+    if not isinstance(stats, dict):
+        stats = {}
+    p25 = clean_float(first_not_none(stats.get("p25"), payload.get("p25")))
+    p75 = clean_float(first_not_none(stats.get("p75"), payload.get("p75")))
     return comp_records[:max_comps], sold_30d, p25, p75
 
 def parse_psa_card_summary(raw_data):
-    """Defensively extracts gem rate, pop counts, grade pricing stats, and sample certs from /v1/psa/card."""
+    """Extracts gem rate, pop counts, priceByGrade stats, and sample certs from /v1/psa/card."""
     payload = raw_data.get("data", raw_data) if isinstance(raw_data, dict) else {}
+    if not isinstance(payload, dict):
+        payload = {}
     pop_obj = payload.get("population") or payload.get("popReport") or payload.get("pop") or {}
+    if not isinstance(pop_obj, dict):
+        pop_obj = {}
 
-    def get_grade_pop(g_key):
-        for container in (pop_obj, payload.get("grades", {})):
-            if isinstance(container, dict) and g_key in container:
-                val = container[g_key]
-                if isinstance(val, dict):
-                    return clean_float(val.get("pop") or val.get("count") or val.get("population"))
-                return clean_float(val)
+    def get_grade_pop(target_grade_str):
+        target_norm = str(target_grade_str).lower().replace("psa", "").strip()
+        # Handle population.grades as a list: [{"grade": "10", ...}, ...]
+        grades_list = pop_obj.get("grades")
+        if isinstance(grades_list, list):
+            for entry in grades_list:
+                if not isinstance(entry, dict):
+                    continue
+                g_val = str(entry.get("grade", "")).lower().replace("psa", "").strip()
+                if g_val == target_norm:
+                    return clean_float(
+                        first_not_none(
+                            entry.get("count"),
+                            entry.get("pop"),
+                            entry.get("population"),
+                            entry.get("total"),
+                        )
+                    )
+        # Fallback if dict-keyed
+        payload_grades = payload.get("grades") if isinstance(payload.get("grades"), dict) else {}
+        for container in (pop_obj, payload_grades):
+            for key in (target_norm, f"psa{target_norm}", f"PSA {target_norm}"):
+                if key in container:
+                    val = container[key]
+                    if isinstance(val, dict):
+                        return clean_float(
+                            first_not_none(val.get("count"), val.get("pop"), val.get("population"))
+                        )
+                    return clean_float(val)
         return None
 
-    pop_10 = get_grade_pop("10") or get_grade_pop("psa10") or get_grade_pop("PSA 10")
-    pop_9 = get_grade_pop("9") or get_grade_pop("psa9") or get_grade_pop("PSA 9")
+    pop_10 = get_grade_pop("10")
+    pop_9 = get_grade_pop("9")
     total_pop = clean_float(
-        pop_obj.get("total") or payload.get("totalPop") or payload.get("totalGraded")
+        first_not_none(
+            pop_obj.get("total"),
+            pop_obj.get("totalGraded"),
+            payload.get("totalPop"),
+            payload.get("totalGraded"),
+        )
     )
     gem_rate = clean_float(
-        payload.get("gemRate") or pop_obj.get("gemRate") or payload.get("psa10GemRate")
+        first_not_none(
+            pop_obj.get("gemRate"),
+            payload.get("gemRate"),
+            payload.get("psa10GemRate"),
+        )
     )
-    # Normalize ratio (e.g., 0.42 -> 42.0%)
+    # Normalize decimal ratios (e.g., 0.42 -> 42.0%)
     if gem_rate is not None and 0 < gem_rate <= 1.0:
         gem_rate = gem_rate * 100.0
-    elif gem_rate is None and pop_10 is not None and total_pop and total_pop > 0:
+    elif gem_rate is None and pop_10 is not None and total_pop is not None and total_pop > 0:
         gem_rate = (pop_10 / total_pop) * 100.0
 
-    # Grade-by-grade pricing rows
+    # Grade-by-grade pricing rows (CompSniper uses priceByGrade)
     price_rows = []
     psa10_est = None
     psa9_est = None
     raw_est = None
 
     price_source = (
-        payload.get("prices") or payload.get("gradeStats") or payload.get("stats") or payload.get("grades")
+        payload.get("priceByGrade")
+        or payload.get("prices")
+        or payload.get("gradeStats")
+        or payload.get("stats")
     )
-    if isinstance(price_source, dict):
-        for k, v in price_source.items():
-            if not isinstance(v, dict):
-                continue
-            avg_p = clean_float(v.get("average") or v.get("avg") or v.get("median"))
-            latest_p = clean_float(v.get("latest") or v.get("lastSale"))
-            min_p = clean_float(v.get("min") or v.get("low"))
-            max_p = clean_float(v.get("max") or v.get("high"))
-            cnt = clean_float(v.get("count") or v.get("salesCount") or v.get("sales"))
-            if any(x is not None for x in (avg_p, latest_p, min_p, max_p)):
-                price_rows.append({
-                    "Grade": str(k).upper(),
-                    "Latest ($)": latest_p,
-                    "Average ($)": avg_p,
-                    "Low ($)": min_p,
-                    "High ($)": max_p,
-                    "Sales": int(cnt) if cnt is not None else None,
-                })
-                key_norm = str(k).lower().replace(" ", "")
-                best_ref = avg_p or latest_p
-                if key_norm in ("10", "psa10") and best_ref:
+
+    def handle_price_entry(grade_label, v):
+        nonlocal psa10_est, psa9_est, raw_est
+        if not isinstance(v, dict):
+            return
+        avg_p = clean_float(first_not_none(v.get("average"), v.get("avg"), v.get("median")))
+        latest_p = clean_float(first_not_none(v.get("latest"), v.get("lastSale")))
+        min_p = clean_float(first_not_none(v.get("min"), v.get("low"), v.get("minimum")))
+        max_p = clean_float(first_not_none(v.get("max"), v.get("high"), v.get("maximum")))
+        cnt = clean_float(first_not_none(v.get("sales"), v.get("count"), v.get("salesCount")))
+        if any(x is not None for x in (avg_p, latest_p, min_p, max_p)):
+            price_rows.append({
+                "Grade": str(grade_label).upper(),
+                "Latest ($)": latest_p,
+                "Average ($)": avg_p,
+                "Low ($)": min_p,
+                "High ($)": max_p,
+                "Sales": int(cnt) if cnt is not None else None,
+            })
+            key_norm = str(grade_label).lower().replace(" ", "")
+            best_ref = avg_p if avg_p is not None else latest_p
+            if best_ref is not None and best_ref > 0:
+                if key_norm in ("10", "psa10"):
                     psa10_est = best_ref
-                elif key_norm in ("9", "psa9") and best_ref:
+                elif key_norm in ("9", "psa9"):
                     psa9_est = best_ref
-                elif key_norm in ("raw", "ungraded") and best_ref:
+                elif key_norm in ("raw", "ungraded"):
                     raw_est = best_ref
 
-    # Extract sample cert numbers from recent sales if included
+    if isinstance(price_source, dict):
+        for k, v in price_source.items():
+            handle_price_entry(k, v)
+    elif isinstance(price_source, list):
+        for entry in price_source:
+            if isinstance(entry, dict):
+                handle_price_entry(entry.get("grade", ""), entry)
+
+    # Extract sample cert numbers from recent sales ('items' in /v1/psa/card)
     sample_certs = []
-    recent_sales = payload.get("recentSales") or payload.get("sales") or []
+    recent_sales = payload.get("items") or payload.get("recentSales") or payload.get("sales") or []
     if isinstance(recent_sales, list):
         for s in recent_sales:
             if not isinstance(s, dict):
                 continue
-            cert = s.get("certNumber") or s.get("cert") or s.get("certificateNumber")
+            cert = first_not_none(s.get("certNumber"), s.get("cert"), s.get("certificateNumber"))
             if cert:
-                lbl = f"{cert} ({s.get('grader', 'PSA')} {s.get('grade', '')})".strip()
+                grader = s.get("gradingCompany") or s.get("grader") or "PSA"
+                lbl = f"{cert} ({grader} {s.get('grade', '')})".strip()
                 if lbl not in sample_certs:
                     sample_certs.append(lbl)
 
@@ -662,7 +731,7 @@ with c_comp1:
     comps_input = st.text_input(
         f"Manual Sold Comps Override (Optional, up to last {MAX_COMPS} sales, comma-separated $)",
         placeholder="Auto-filled via CompSniper when key is set",
-        help=f"Leave blank to pull accepted Best Offer + sold comps from CompSniper automatically."
+        help="Leave blank to pull accepted Best Offer + sold comps from CompSniper automatically."
     )
 with c_comp2:
     manual_sold_30d = st.number_input(
@@ -770,7 +839,7 @@ if st.button("Scan eBay Market (1 CompSniper Credit)", type="primary"):
                 ]
                 total_active = len(bin_items) if len(raw_bin_items) < 100 else bin_data.get("total", len(bin_items))
 
-                # Watcher counts (only for items with stale BO / casual seller flags initially; price flags also evaluated live)
+                # Watcher counts for stale Best Offer or casual seller listings
                 watch_map = {}
                 if fetch_watchers:
                     for it in bin_items:
@@ -925,7 +994,7 @@ if sr:
             hide_index=True,
             use_container_width=True
         )
-        included_df = edited_df[edited_df["Include"] == True]
+        included_df = edited_df[edited_df["Include"].fillna(False)]
         included_count = len(included_df)
         if included_count > 0:
             avg_total_comp = float(included_df["Total ($)"].mean())
@@ -947,7 +1016,7 @@ if sr:
 
     # Volatility read from p25/p75 if returned by CompSniper
     volatility_text = "N/A"
-    if sr["p25"] and sr["p75"] and avg_total_comp > 0:
+    if sr["p25"] is not None and sr["p75"] is not None and avg_total_comp > 0:
         spread_pct = ((sr["p75"] - sr["p25"]) / (2 * avg_total_comp)) * 100
         volatility_text = f"±{spread_pct:.1f}% (p25 ${sr['p25']:.0f} – p75 ${sr['p75']:.0f})"
 
@@ -1226,6 +1295,8 @@ if sr:
             if st.button("Pull PSA Gem Rate & Pop (1 Credit)", key="btn_psa_card"):
                 if not COMPSNIPER_API_KEY:
                     st.error("Add your COMPSNIPER_API_KEY in the sidebar or Streamlit Secrets first.")
+                elif not psa_q_input.strip() and not psa_spec_id.strip():
+                    st.warning("Enter a PSA Card Search Query or a PSA Spec ID first.")
                 else:
                     try:
                         with st.spinner("Fetching /v1/psa/card (timeRange=0)..."):
@@ -1258,18 +1329,40 @@ if sr:
 
                 # Interactive Grading EV Calculator (assumes PSA 9 or 10 outcome)
                 st.markdown("#### 🧮 Raw-to-Graded EV Calculator")
+                default_gem = min(100.0, max(0.0, float(parsed["gem_rate"] if parsed["gem_rate"] is not None else 45.0)))
+                default_psa10 = max(0.0, float(parsed["psa10_est"] or 0.0))
+                default_psa9 = max(0.0, float(parsed["psa9_est"] or 0.0))
+                default_raw_cost = max(
+                    0.0,
+                    float(round(
+                        avg_total_comp
+                        if (sr["card_condition"] == "Raw (Ungraded)" and avg_total_comp > 0)
+                        else (parsed["raw_est"] or 0.0),
+                        2
+                    ))
+                )
+
                 ev_c1, ev_c2, ev_c3, ev_c4 = st.columns(4)
                 with ev_c1:
                     ev_gem = st.number_input(
-                        "Gem Rate (%)", value=float(parsed["gem_rate"] or 45.0), min_value=0.0, max_value=100.0, step=1.0
+                        "Gem Rate (%)", value=default_gem, min_value=0.0, max_value=100.0, step=1.0,
+                        key=f"ev_gem_{sr['scan_id']}_{default_gem}"
                     )
                 with ev_c2:
-                    ev_psa10 = st.number_input("Est. PSA 10 Sale ($)", value=float(parsed["psa10_est"] or 0.0), min_value=0.0, step=5.0)
+                    ev_psa10 = st.number_input(
+                        "Est. PSA 10 Sale ($)", value=default_psa10, min_value=0.0, step=5.0,
+                        key=f"ev_10_{sr['scan_id']}_{default_psa10}"
+                    )
                 with ev_c3:
-                    ev_psa9 = st.number_input("Est. PSA 9 Sale ($)", value=float(parsed["psa9_est"] or 0.0), min_value=0.0, step=5.0)
+                    ev_psa9 = st.number_input(
+                        "Est. PSA 9 Sale ($)", value=default_psa9, min_value=0.0, step=5.0,
+                        key=f"ev_9_{sr['scan_id']}_{default_psa9}"
+                    )
                 with ev_c4:
-                    default_raw_cost = avg_total_comp if sr["card_condition"] == "Raw (Ungraded)" and avg_total_comp > 0 else float(parsed["raw_est"] or 0.0)
-                    ev_raw_cost = st.number_input("Raw Buy Cost ($)", value=float(round(default_raw_cost, 2)), min_value=0.0, step=1.0)
+                    ev_raw_cost = st.number_input(
+                        "Raw Buy Cost ($)", value=default_raw_cost, min_value=0.0, step=1.0,
+                        key=f"ev_raw_{sr['scan_id']}_{default_raw_cost}"
+                    )
 
                 if ev_psa10 > 0 or ev_psa9 > 0:
                     _, _, net10 = calc_flip_metrics(0.0, ev_psa10, is_store=is_ebay_store, promoted_pct=promoted_pct)
@@ -1306,6 +1399,8 @@ if sr:
             if st.button("Load 3-Year Price Chart (1 Credit)", key="btn_research"):
                 if not COMPSNIPER_API_KEY:
                     st.error("Add your COMPSNIPER_API_KEY in the sidebar or Streamlit Secrets first.")
+                elif not research_kw.strip():
+                    st.warning("Enter a Short Research Keyword first.")
                 else:
                     try:
                         with st.spinner("Fetching /v1/research/sold (singleUnitOnly=true)..."):
@@ -1316,7 +1411,10 @@ if sr:
 
             raw_res = st.session_state.get("research_data")
             if raw_res is not None:
-                res_items = raw_res.get("items") or raw_res.get("results") or raw_res.get("sales") or []
+                res_payload = raw_res.get("data", raw_res) if isinstance(raw_res, dict) else {}
+                if not isinstance(res_payload, dict):
+                    res_payload = {}
+                res_items = res_payload.get("items") or res_payload.get("results") or res_payload.get("sales") or []
                 hist_rows = []
                 for it in res_items:
                     title = it.get("title", "")
@@ -1416,8 +1514,14 @@ if cert_data:
         elif "cardladder" in cert_data:
             cl_raw = cert_data["cardladder"]
             cl_payload = cl_raw.get("data", cl_raw) if isinstance(cl_raw, dict) else {}
+            if not isinstance(cl_payload, dict):
+                cl_payload = {}
             cl_val = clean_float(
-                cl_payload.get("value") or cl_payload.get("clValue") or cl_payload.get("estimatedValue")
+                first_not_none(
+                    cl_payload.get("value"),
+                    cl_payload.get("clValue"),
+                    cl_payload.get("estimatedValue"),
+                )
             )
             st.markdown("#### Card Ladder Result")
             if cl_val is not None:
@@ -1431,10 +1535,12 @@ if cert_data:
         elif "psa_cert" in cert_data:
             pc_raw = cert_data["psa_cert"]
             pc = pc_raw.get("data", pc_raw) if isinstance(pc_raw, dict) else {}
+            if not isinstance(pc, dict):
+                pc = {}
             st.markdown("#### PSA Cert Verification")
             pc1, pc2, pc3 = st.columns(3)
-            pc1.metric("Grade", str(pc.get("grade") or pc.get("cardGrade") or "See JSON"))
-            pc2.metric("Pop", str(pc.get("totalPopulation") or pc.get("population") or "See JSON"))
-            pc3.metric("Pop Higher", str(pc.get("populationHigher") or pc.get("popHigher") or "See JSON"))
+            pc1.metric("Grade", str(first_not_none(pc.get("grade"), pc.get("cardGrade"), "See JSON")))
+            pc2.metric("Pop", str(first_not_none(pc.get("totalPopulation"), pc.get("population"), "See JSON")))
+            pc3.metric("Pop Higher", str(first_not_none(pc.get("populationHigher"), pc.get("popHigher"), "See JSON")))
             with st.expander("View Full PSA Cert JSON"):
                 st.json(pc_raw)
