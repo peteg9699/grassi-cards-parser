@@ -25,6 +25,18 @@ DEFAULT_BASE_EXCLUDES = (
 RAW_GRADING_EXCLUDES = [
     "psa", "bgs", "sgc", "cgc", "csg", "hga", "beckett", "graded", "slab", "slabbed"
 ]
+
+PANINI_BRAND_KEYWORDS = {
+    "prizm", "mosaic", "optic", "select", "donruss", "contenders",
+    "national treasures", "immaculate", "spectra", "chronicles",
+    "flux", "obsidian", "certified", "absolute", "phoenix", "illusions"
+}
+
+TOPPS_BRAND_KEYWORDS = {
+    "heritage", "stadium club", "finest", "allen & ginter",
+    "inception", "tribute", "pristine", "cosmic chrome"
+}
+
 MAX_COMPS = 10
 
 def get_eastern_tz():
@@ -44,7 +56,7 @@ def load_secret(key_name):
         return ""
 
 # --- Initialize Session State ---
-for state_key in ("scan_results", "psa_card_data", "research_data", "cert_lookup_data"):
+for state_key in ("scan_results", "psa_search_data", "psa_card_data", "research_data", "cert_lookup_data"):
     if state_key not in st.session_state:
         st.session_state[state_key] = None
 
@@ -269,6 +281,32 @@ def build_search_query(player, card_set, condition_type, grade, mode, specific_p
 
     return query
 
+def _has_keyword(text, keywords):
+    """Matches any keyword or phrase on whole-word boundaries."""
+    return any(re.search(rf"\b{re.escape(kw)}\b", text) for kw in keywords)
+
+def _insert_brand(set_str, brand):
+    """Inserts brand after a leading year (e.g., 2024 or 2024-25), else prepends it."""
+    if re.match(r"^\d{4}(?:-\d{2,4})?\s+", set_str):
+        return re.sub(r"^(\d{4}(?:-\d{2,4})?)\s+", rf"\1 {brand} ", set_str, count=1)
+    return f"{brand} {set_str}"
+
+def build_default_psa_query(set_name, player_name, card_number, specific_parallel):
+    """Formats a PSA-friendly catalog query (adds 'Panini' or 'Topps' for standalone sub-brands if omitted)."""
+    s = set_name.strip()
+    s_lower = s.lower()
+    has_known_brand = _has_keyword(s_lower, {"panini", "topps", "bowman"})
+
+    if not has_known_brand:
+        if _has_keyword(s_lower, PANINI_BRAND_KEYWORDS):
+            s = _insert_brand(s, "Panini")
+        elif _has_keyword(s_lower, TOPPS_BRAND_KEYWORDS):
+            s = _insert_brand(s, "Topps")
+
+    clean_num = card_number.strip().lstrip("#").strip() if card_number else ""
+    parts = [s, player_name.strip(), clean_num, specific_parallel.strip()]
+    return " ".join(p for p in parts if p)
+
 def build_research_keyword(player, card_set, card_num, condition_type, grade, mode, specific_parallel):
     """Builds a shorter positive-only keyword for /v1/research/sold (every word must appear in titles)."""
     parts = []
@@ -388,7 +426,6 @@ def get_item_watch_count(token, item_id):
 def fetch_compsniper_scrape_cached(api_key, search_query):
     """
     Main Scan: GET /v1/scrape (1 credit) with bestOfferPrice=true and relevance=true.
-    Returns raw JSON payload so filtering changes don't burn another credit.
     """
     params = {
         "keyword": search_query,
@@ -397,6 +434,14 @@ def fetch_compsniper_scrape_cached(api_key, search_query):
         "relevance": "true",
     }
     return compsniper_get(api_key, "/v1/scrape", params, timeout=25)
+
+@st.cache_data(ttl=3600)
+def fetch_compsniper_psa_search_cached(api_key, keyword):
+    """
+    On-demand PSA Catalog Search: GET /v1/psa/search (1 credit) to find exact specId and variety.
+    """
+    params = {"keyword": keyword.strip(), "count": "20"}
+    return compsniper_get(api_key, "/v1/psa/search", params, timeout=25)
 
 @st.cache_data(ttl=3600)
 def fetch_compsniper_psa_card_cached(api_key, query_text="", spec_id=""):
@@ -414,7 +459,6 @@ def fetch_compsniper_psa_card_cached(api_key, query_text="", spec_id=""):
 def fetch_compsniper_research_cached(api_key, keyword):
     """
     On-demand 3-Year Sold History: GET /v1/research/sold (1 credit, singleUnitOnly=true).
-    Uses 1,094 days back so leap years typically do not trigger the 3-year cutoff error.
     """
     today_utc = datetime.now(timezone.utc).date()
     start_date = (today_utc - timedelta(days=1094)).strftime("%Y-%m-%d")
@@ -491,18 +535,56 @@ def parse_compsniper_scrape(
     p75 = clean_float(first_not_none(stats.get("p75"), payload.get("p75")))
     return comp_records[:max_comps], sold_30d, p25, p75
 
+def parse_psa_search_options(raw_search):
+    """Parses /v1/psa/search response into selectable (spec_id, display_label) tuples."""
+    payload = raw_search.get("data", raw_search) if isinstance(raw_search, dict) else {}
+    if not isinstance(payload, dict):
+        payload = {}
+    items = payload.get("items") or payload.get("results") or payload.get("cards") or []
+    options = []
+    if isinstance(items, list):
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            spec_id = str(first_not_none(it.get("specId"), it.get("id"), "")).strip()
+            if not spec_id:
+                continue
+            year = str(it.get("year") or "").strip()
+            set_nm = str(it.get("setName") or it.get("set") or "").strip()
+            c_num = str(it.get("cardNumber") or it.get("number") or "").strip()
+            subj = str(it.get("subject") or it.get("player") or it.get("name") or "").strip()
+            var = str(it.get("variety") or it.get("parallel") or "Base").strip() or "Base"
+            desc = str(it.get("description") or "").strip()
+            summary = " ".join(p for p in [year, set_nm, c_num, subj] if p) or desc
+            label = f"{summary} — [{var}] (specId: {spec_id})"
+            options.append((spec_id, label))
+    return options
+
 def parse_psa_card_summary(raw_data):
-    """Extracts gem rate, pop counts, priceByGrade stats, and sample certs from /v1/psa/card."""
+    """Extracts matched card info, gem rate, pop counts, priceByGrade stats, and sample certs from /v1/psa/card."""
     payload = raw_data.get("data", raw_data) if isinstance(raw_data, dict) else {}
     if not isinstance(payload, dict):
         payload = {}
+
+    card_obj = payload.get("card") if isinstance(payload.get("card"), dict) else {}
+    matched_spec_id = str(first_not_none(card_obj.get("specId"), payload.get("specId"), "")).strip()
+    matched_parts = [
+        card_obj.get("year"),
+        card_obj.get("setName") or card_obj.get("set"),
+        card_obj.get("cardNumber") or card_obj.get("number"),
+        card_obj.get("subject") or card_obj.get("name"),
+    ]
+    matched_title = " ".join(str(p).strip() for p in matched_parts if p)
+    matched_variety = str(card_obj.get("variety") or card_obj.get("parallel") or "").strip()
+    if matched_title and matched_variety:
+        matched_title = f"{matched_title} — [{matched_variety}]"
+
     pop_obj = payload.get("population") or payload.get("popReport") or payload.get("pop") or {}
     if not isinstance(pop_obj, dict):
         pop_obj = {}
 
     def get_grade_pop(target_grade_str):
         target_norm = str(target_grade_str).lower().replace("psa", "").strip()
-        # Handle population.grades as a list: [{"grade": "10", ...}, ...]
         grades_list = pop_obj.get("grades")
         if isinstance(grades_list, list):
             for entry in grades_list:
@@ -510,15 +592,19 @@ def parse_psa_card_summary(raw_data):
                     continue
                 g_val = str(entry.get("grade", "")).lower().replace("psa", "").strip()
                 if g_val == target_norm:
-                    return clean_float(
-                        first_not_none(
-                            entry.get("count"),
-                            entry.get("pop"),
-                            entry.get("population"),
-                            entry.get("total"),
-                        )
+                    direct = first_not_none(
+                        entry.get("count"),
+                        entry.get("pop"),
+                        entry.get("population"),
+                        entry.get("total"),
                     )
-        # Fallback if dict-keyed
+                    if direct is not None:
+                        return clean_float(direct)
+                    for k, v in entry.items():
+                        if k.lower() not in ("grade", "qualifier", "qualifiers", "pct", "percentage"):
+                            num = clean_float(v)
+                            if num is not None:
+                                return num
         payload_grades = payload.get("grades") if isinstance(payload.get("grades"), dict) else {}
         for container in (pop_obj, payload_grades):
             for key in (target_norm, f"psa{target_norm}", f"PSA {target_norm}"):
@@ -526,7 +612,7 @@ def parse_psa_card_summary(raw_data):
                     val = container[key]
                     if isinstance(val, dict):
                         return clean_float(
-                            first_not_none(val.get("count"), val.get("pop"), val.get("population"))
+                            first_not_none(val.get("count"), val.get("pop"), val.get("population"), val.get("total"))
                         )
                     return clean_float(val)
         return None
@@ -548,13 +634,11 @@ def parse_psa_card_summary(raw_data):
             payload.get("psa10GemRate"),
         )
     )
-    # Normalize decimal ratios (e.g., 0.42 -> 42.0%)
     if gem_rate is not None and 0 < gem_rate <= 1.0:
         gem_rate = gem_rate * 100.0
     elif gem_rate is None and pop_10 is not None and total_pop is not None and total_pop > 0:
         gem_rate = (pop_10 / total_pop) * 100.0
 
-    # Grade-by-grade pricing rows (CompSniper uses priceByGrade)
     price_rows = []
     psa10_est = None
     psa9_est = None
@@ -571,10 +655,10 @@ def parse_psa_card_summary(raw_data):
         nonlocal psa10_est, psa9_est, raw_est
         if not isinstance(v, dict):
             return
-        avg_p = clean_float(first_not_none(v.get("average"), v.get("avg"), v.get("median")))
-        latest_p = clean_float(first_not_none(v.get("latest"), v.get("lastSale")))
-        min_p = clean_float(first_not_none(v.get("min"), v.get("low"), v.get("minimum")))
-        max_p = clean_float(first_not_none(v.get("max"), v.get("high"), v.get("maximum")))
+        avg_p = clean_float(first_not_none(v.get("averagePrice"), v.get("average"), v.get("avg"), v.get("median")))
+        latest_p = clean_float(first_not_none(v.get("latestPrice"), v.get("latest"), v.get("lastSale")))
+        min_p = clean_float(first_not_none(v.get("minPrice"), v.get("min"), v.get("low"), v.get("minimum")))
+        max_p = clean_float(first_not_none(v.get("maxPrice"), v.get("max"), v.get("high"), v.get("maximum")))
         cnt = clean_float(first_not_none(v.get("sales"), v.get("count"), v.get("salesCount")))
         if any(x is not None for x in (avg_p, latest_p, min_p, max_p)):
             price_rows.append({
@@ -603,7 +687,6 @@ def parse_psa_card_summary(raw_data):
             if isinstance(entry, dict):
                 handle_price_entry(entry.get("grade", ""), entry)
 
-    # Extract sample cert numbers from recent sales ('items' in /v1/psa/card)
     sample_certs = []
     recent_sales = payload.get("items") or payload.get("recentSales") or payload.get("sales") or []
     if isinstance(recent_sales, list):
@@ -618,6 +701,8 @@ def parse_psa_card_summary(raw_data):
                     sample_certs.append(lbl)
 
     return {
+        "matched_title": matched_title,
+        "matched_spec_id": matched_spec_id,
         "gem_rate": round(gem_rate, 1) if gem_rate is not None else None,
         "pop_10": int(pop_10) if pop_10 is not None else None,
         "pop_9": int(pop_9) if pop_9 is not None else None,
@@ -924,6 +1009,7 @@ if st.button("Scan eBay Market (1 CompSniper Credit)", type="primary"):
                 ]
 
                 # Reset card-specific deep-dive data on new scan
+                st.session_state["psa_search_data"] = None
                 st.session_state["psa_card_data"] = None
                 st.session_state["research_data"] = None
                 st.session_state["scan_results"] = {
@@ -952,6 +1038,9 @@ if st.button("Scan eBay Market (1 CompSniper Credit)", type="primary"):
                     "all_auc_items": all_auc_items,
                     "cross_grade_items": cross_grade_items,
                     "broad_items": broad_items,
+                    "default_psa_query": build_default_psa_query(
+                        set_name, player_name, card_number, specific_parallel
+                    ),
                     "default_research_kw": build_research_keyword(
                         player_name, set_name, card_number, card_condition, target_grade, parallel_mode, specific_parallel
                     ),
@@ -1283,20 +1372,55 @@ if sr:
         # --- Left Half: PSA Gem Rate, Pop Report & Grading EV ---
         with g_col:
             st.markdown("### 🏆 PSA Gem Rate, Pop Report & Grading EV")
-            default_psa_q = " ".join(
-                p for p in [sr["set_name"], sr["player_name"], sr["card_number"], sr["specific_parallel"]] if p
+            psa_q_input = st.text_input(
+                "PSA Catalog Search Query (include brand like Panini/Topps/Bowman)",
+                value=sr["default_psa_query"],
+                key=f"psa_q_{sr['scan_id']}"
             )
-            psa_q_input = st.text_input("PSA Card Search Query", value=default_psa_q, key=f"psa_q_{sr['scan_id']}")
+
+            if st.button("1️⃣ Find Exact PSA Card / Spec ID (1 Credit)", key="btn_psa_search"):
+                if not COMPSNIPER_API_KEY:
+                    st.error("Add your COMPSNIPER_API_KEY in the sidebar or Streamlit Secrets first.")
+                elif not psa_q_input.strip():
+                    st.warning("Enter a PSA Catalog Search Query first.")
+                else:
+                    try:
+                        with st.spinner("Searching PSA catalog (/v1/psa/search)..."):
+                            st.session_state["psa_search_data"] = fetch_compsniper_psa_search_cached(
+                                COMPSNIPER_API_KEY, psa_q_input
+                            )
+                    except Exception as e:
+                        st.error(str(e))
+
+            selected_spec_from_dropdown = ""
+            raw_psa_search = st.session_state.get("psa_search_data")
+            if raw_psa_search is not None:
+                search_opts = parse_psa_search_options(raw_psa_search)
+                if search_opts:
+                    labels = [lbl for _, lbl in search_opts]
+                    chosen_lbl = st.selectbox(
+                        f"Select Exact PSA Spec ({len(search_opts)} matches found):",
+                        labels,
+                        key=f"psa_spec_pick_{sr['scan_id']}"
+                    )
+                    selected_spec_from_dropdown = dict((lbl, sid) for sid, lbl in search_opts).get(chosen_lbl, "")
+                else:
+                    st.warning("No PSA catalog cards matched that query. Try broadening the query (e.g., drop the card number).")
+                    with st.expander("🔧 Raw /v1/psa/search JSON (Debug)"):
+                        st.json(raw_psa_search)
+
             psa_spec_id = st.text_input(
-                "Optional PSA Spec ID (exact match)",
-                placeholder="e.g., 1234567 — overrides text query if filled",
-                key=f"psa_spec_{sr['scan_id']}"
+                "PSA Spec ID (auto-filled from selector above, or paste manually)",
+                value=selected_spec_from_dropdown,
+                placeholder="Leave blank to search directly by keyword",
+                key=f"psa_spec_{sr['scan_id']}_{selected_spec_from_dropdown}"
             )
-            if st.button("Pull PSA Gem Rate & Pop (1 Credit)", key="btn_psa_card"):
+
+            if st.button("2️⃣ Pull PSA Gem Rate & Pop (1 Credit)", key="btn_psa_card"):
                 if not COMPSNIPER_API_KEY:
                     st.error("Add your COMPSNIPER_API_KEY in the sidebar or Streamlit Secrets first.")
                 elif not psa_q_input.strip() and not psa_spec_id.strip():
-                    st.warning("Enter a PSA Card Search Query or a PSA Spec ID first.")
+                    st.warning("Enter a PSA Catalog Search Query or a PSA Spec ID first.")
                 else:
                     try:
                         with st.spinner("Fetching /v1/psa/card (timeRange=0)..."):
@@ -1308,6 +1432,15 @@ if sr:
             raw_psa = st.session_state.get("psa_card_data")
             if raw_psa is not None:
                 parsed = parse_psa_card_summary(raw_psa)
+                if parsed["matched_title"]:
+                    st.info(f"**Matched PSA Card:** {parsed['matched_title']} *(specId: {parsed['matched_spec_id'] or 'N/A'})*")
+                elif parsed["total_pop"] is None and parsed["gem_rate"] is None:
+                    st.warning(
+                        "PSA returned no population record for that direct keyword. "
+                        "Click **1️⃣ Find Exact PSA Card / Spec ID** above to pick the exact card from PSA's catalog, "
+                        "or inspect the **Raw /v1/psa/card JSON** expander below."
+                    )
+
                 k1, k2, k3, k4 = st.columns(4)
                 k1.metric("Gem Rate", f"{parsed['gem_rate']:.1f}%" if parsed["gem_rate"] is not None else "N/A")
                 k2.metric("PSA 10 Pop", f"{parsed['pop_10']:,}" if parsed["pop_10"] is not None else "N/A")
