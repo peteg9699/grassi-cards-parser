@@ -22,6 +22,20 @@ DEFAULT_BASE_EXCLUDES = (
     "printing plate, numbered"
 )
 
+EXTRA_BASE_PARALLEL_PATTERNS = [
+    r"\blaser\b",
+    r"\brwb\b",
+    r"red\s*[/\-]?\s*white\s*[/\-]?\s*blue",
+    r"no\s*huddle",
+    r"fast\s*break",
+    r"cracked\s*ice",
+    r"\bchoice\b",
+    r"\breactive\b",
+    r"\bparallel\b",
+    r"\bsp\b",
+    r"\bssp\b",
+]
+
 RAW_GRADING_EXCLUDES = [
     "psa", "bgs", "sgc", "cgc", "csg", "hga", "tag", "beckett", "graded", "slab", "slabbed"
 ]
@@ -270,7 +284,6 @@ def calc_grading_economics(raw_buy, all_in_grade_cost, gem_rate_pct, psa10_exit,
     ev_profit = round(ev_net_proceeds - total_cost, 2)
     ev_margin = round((ev_profit / ev_gross) * 100.0, 1) if ev_gross > 0 else 0.0
 
-    # Break-even gem rate: g * net10 + (1-g) * net9 = total_cost
     if net9 >= total_cost:
         be_gem = 0.0
     elif net10 <= total_cost or net10 <= net9:
@@ -278,7 +291,6 @@ def calc_grading_economics(raw_buy, all_in_grade_cost, gem_rate_pct, psa10_exit,
     else:
         be_gem = round(((total_cost - net9) / (net10 - net9)) * 100.0, 1)
 
-    # Target-margin gem rate
     m = target_margin_pct / 100.0
     denom = (net10 - m * psa10_exit) - (net9 - m * psa9_exit)
     numer = total_cost - (net9 - m * psa9_exit)
@@ -372,11 +384,19 @@ def build_default_psa_query(set_name, player_name, card_number, specific_paralle
     return " ".join(p for p in [s, player_name.strip(), clean_num, specific_parallel.strip()] if p)
 
 
-def matches_card_identity(title, mode, specific_parallel, exclude_csv, exclude_numbered, player="", card_set="", card_num=""):
-    """Enforces card number, parallel rules, and excludes multi-card lots."""
+def matches_card_identity(
+    title, mode, specific_parallel, exclude_csv, exclude_numbered,
+    player="", card_set="", card_num="", subtitle=""
+):
+    """
+    Enforces card number, parallel rules, Double-Prizm / Double-Mosaic / Select-Prizm catches,
+    glued/misspelled Silver, subtitle checks, and excludes multi-card lots.
+    """
     if not title:
         return False
-    if re.search(r"\b(lot\s+of\s+\d+|card\s+lot|\d+\s+card\s+lot|x\s*[2-9]|[2-9]\s*x\s+lot)\b", title, re.IGNORECASE):
+    full_text = f"{title} {subtitle}".strip()
+
+    if re.search(r"\b(lot\s+of\s+\d+|card\s+lot|\d+\s+card\s+lot|x\s*[2-9]|[2-9]\s*x\s+lot)\b", full_text, re.IGNORECASE):
         return False
 
     if card_num and card_num.strip():
@@ -385,15 +405,43 @@ def matches_card_identity(title, mode, specific_parallel, exclude_csv, exclude_n
             return False
 
     if mode == "Specific Parallel" and specific_parallel.strip():
-        if not re.search(rf"\b{re.escape(specific_parallel.strip())}\b", title, re.IGNORECASE):
+        if not re.search(rf"\b{re.escape(specific_parallel.strip())}\b", full_text, re.IGNORECASE):
             return False
 
     if mode in ("Base Only", "Specific Parallel"):
-        if exclude_numbered and re.search(r"(?:/|\bout of\s*)\d+", title, re.IGNORECASE):
+        protected_lower = f"{player} {card_set} {specific_parallel}".lower()
+
+        if exclude_numbered and re.search(r"(?:/|\bout of\s*)\d+", full_text, re.IGNORECASE):
             return False
         for w in get_effective_excludes(exclude_csv, player, card_set, specific_parallel):
-            if re.search(rf"\b{re.escape(w)}\b", title, re.IGNORECASE):
+            if re.search(rf"\b{re.escape(w)}\b", full_text, re.IGNORECASE):
                 return False
+
+        if mode == "Base Only":
+            # 1. Catch glued or misspelled Silver ("SilverPrizm", "Silvr", "Siver")
+            if "silver" not in protected_lower and re.search(r"silver|silvr|siver", full_text, re.IGNORECASE):
+                return False
+
+            # 2. Catch common Panini/Topps parallel terms beyond DEFAULT_BASE_EXCLUDES
+            for pat in EXTRA_BASE_PARALLEL_PATTERNS:
+                if not re.search(pat, protected_lower, re.IGNORECASE) and re.search(pat, full_text, re.IGNORECASE):
+                    return False
+
+            # 3. Catch Panini "Double Prizm" Silver listings ("2020 Panini Prizm ... #307 Prizm")
+            #    and standalone "Prizm" parallels on Select / Mosaic / Optic base searches
+            set_prizm_cnt = len(re.findall(r"\bprizms?\b", card_set, re.IGNORECASE))
+            is_panini_chrome = bool(re.search(r"\b(prizm|select|mosaic|optic)\b", card_set, re.IGNORECASE))
+            if set_prizm_cnt > 0 or is_panini_chrome:
+                cleaned_p = re.sub(r"\b(?:base\s+prizms?|prizms?\s+base)\b", "base", title, flags=re.IGNORECASE)
+                if len(re.findall(r"\bprizms?\b", cleaned_p, re.IGNORECASE)) > set_prizm_cnt:
+                    return False
+
+            # 4. Catch Panini "Double Mosaic" Silver Mosaic listings
+            set_mosaic_cnt = len(re.findall(r"\bmosaics?\b", card_set, re.IGNORECASE))
+            if set_mosaic_cnt > 0:
+                cleaned_m = re.sub(r"\b(?:base\s+mosaics?|mosaics?\s+base)\b", "base", title, flags=re.IGNORECASE)
+                if len(re.findall(r"\bmosaics?\b", cleaned_m, re.IGNORECASE)) > set_mosaic_cnt:
+                    return False
     return True
 
 
@@ -412,6 +460,24 @@ def classify_condition_bucket(title):
     if not any(re.search(rf"\b{re.escape(g)}\b", title, re.IGNORECASE) for g in RAW_GRADING_EXCLUDES):
         return "RAW"
     return "OTHER"
+
+
+def filter_suspected_parallels(records, max_mult=1.65, min_mult=0.45, min_dollar_band=10.0):
+    """
+    Removes severe price outliers (such as unlabeled Silver Prizms with no parallel keyword)
+    against the full bucket median before slicing the latest 10 comps.
+    """
+    if len(records) < 4:
+        return records, 0
+    med = float(pd.Series([r["Sold Price ($)"] for r in records]).median())
+    if med <= 0:
+        return records, 0
+    upper_cap = max(med * max_mult, med + min_dollar_band)
+    lower_cap = min(med * min_mult, max(0.0, med - min_dollar_band))
+    kept = [r for r in records if lower_cap <= r["Sold Price ($)"] <= upper_cap]
+    if len(kept) < 2:
+        return records, 0
+    return kept, len(records) - len(kept)
 
 
 def tag_initial_outliers(records):
@@ -443,6 +509,7 @@ def fetch_scrape_240_cached(api_key, query, relevance_flag="false"):
         "ebaySite": "ebay.com",
         "count": "240",
         "bestOfferPrice": "true",
+        "exactMatch": "true",
         "relevance": relevance_flag,
     }
     return compsniper_get(api_key, "/v1/scrape", params, timeout=30)
@@ -451,16 +518,6 @@ def fetch_scrape_240_cached(api_key, query, relevance_flag="false"):
 @st.cache_data(ttl=86400)
 def fetch_psa_cert_cached(api_key, cert_num):
     return compsniper_get(api_key, "/v1/psa/cert", {"cert": cert_num.strip(), "count": "10"}, timeout=25)
-
-
-@st.cache_data(ttl=3600)
-def fetch_psa_card_cached(api_key, keyword="", spec_id=""):
-    params = {"timeRange": "0", "count": "20"}
-    if spec_id.strip():
-        params["specId"] = spec_id.strip()
-    else:
-        params["keyword"] = keyword.strip()
-    return compsniper_get(api_key, "/v1/psa/card", params, timeout=25)
 
 
 @st.cache_data(ttl=3600)
@@ -482,8 +539,14 @@ def fetch_alt_sales_cached(api_key, keyword="", asset_id="", grader="PSA", grade
     return compsniper_get(api_key, "/v1/alt/sales", params, timeout=60)
 
 
-def parse_scrape_buckets(raw_data, fallback_raw_ship, fallback_slab_ship, mode, specific_parallel, exclude_csv, exclude_numbered, player, card_set, card_num):
-    """Splits a single count=240 /v1/scrape response locally into RAW, PSA 10, and PSA 9 lists."""
+def parse_scrape_buckets(
+    raw_data, fallback_raw_ship, fallback_slab_ship, mode, specific_parallel,
+    exclude_csv, exclude_numbered, player, card_set, card_num
+):
+    """
+    Splits a single count=240 /v1/scrape response locally into RAW, PSA 10, and PSA 9 lists,
+    dropping loose 'similar' matches and suspected unlabeled parallel price outliers.
+    """
     payload = raw_data.get("data", raw_data) if isinstance(raw_data, dict) else {}
     if not isinstance(payload, dict):
         payload = {}
@@ -491,10 +554,14 @@ def parse_scrape_buckets(raw_data, fallback_raw_ship, fallback_slab_ship, mode, 
     buckets = {"RAW": [], "PSA 10": [], "PSA 9": []}
 
     for item in items:
+        if str(item.get("matchQuality", "")).strip().lower() == "similar":
+            continue
+
         title = item.get("title", "")
+        subtitle = item.get("subtitle") or ""
         if not matches_card_identity(
             title, mode, specific_parallel, exclude_csv, exclude_numbered,
-            player=player, card_set=card_set, card_num=card_num
+            player=player, card_set=card_set, card_num=card_num, subtitle=subtitle
         ):
             continue
 
@@ -521,13 +588,18 @@ def parse_scrape_buckets(raw_data, fallback_raw_ship, fallback_slab_ship, mode, 
             "URL": item.get("url") or item.get("itemWebUrl") or None,
         })
 
-    return {
-        k: tag_initial_outliers(v) for k, v in buckets.items()
-    }, len(items)
+    cleaned_buckets = {}
+    outliers_removed = {}
+    for k, v in buckets.items():
+        filtered_v, dropped_cnt = filter_suspected_parallels(v)
+        cleaned_buckets[k] = tag_initial_outliers(filtered_v)
+        outliers_removed[k] = dropped_cnt
+
+    return cleaned_buckets, len(items), outliers_removed
 
 
 def parse_gem_rate_response(raw_data, source_kind="cert"):
-    """Extracts matched description, gem rate, and pop counts from /v1/psa/cert or /v1/psa/card."""
+    """Extracts matched description, gem rate, and pop counts from /v1/psa/cert."""
     payload = raw_data.get("data", raw_data) if isinstance(raw_data, dict) else {}
     if not isinstance(payload, dict):
         payload = {}
@@ -860,11 +932,11 @@ with st.sidebar:
 # =====================================================================
 c1, c2, c3, c4 = st.columns([2, 2, 1.2, 1.8])
 with c1:
-    player_name = st.text_input("Player Name", placeholder="e.g., Aaron Judge")
+    player_name = st.text_input("Player Name", placeholder="e.g., Joe Burrow")
 with c2:
-    set_name = st.text_input("Set Name", placeholder="e.g., 2021 Topps")
+    set_name = st.text_input("Set Name", placeholder="e.g., 2020 Prizm")
 with c3:
-    card_number = st.text_input("Card # (Optional)", placeholder="e.g., 99 or 307")
+    card_number = st.text_input("Card # (Optional)", placeholder="e.g., 307 or 99")
 with c4:
     parallel_mode = st.selectbox("Parallel Filter", ["Base Only", "Specific Parallel", "All Parallels"], index=0)
 
@@ -902,8 +974,8 @@ tab1, tab2 = st.tabs([
 # =====================================================================
 with tab1:
     st.caption(
-        "Pulls up to **240 recent eBay sales** in **1 CompSniper credit** (with accepted Best Offers) and splits them locally into "
-        "**Raw**, **PSA 10**, and **PSA 9** buckets to determine whether grading is worth it."
+        "Pulls up to **240 recent eBay sales** in **1 CompSniper credit** (strict `exactMatch`, accepted Best Offers, "
+        "Double-Prizm/Mosaic catches, and 1.65x price-outlier filtering) and splits them locally into **Raw**, **PSA 10**, and **PSA 9**."
     )
 
     if st.button("Pull Raw, PSA 10 & PSA 9 Sold Comps (1 Credit)", type="primary", key="btn_t1_pull"):
@@ -918,10 +990,10 @@ with tab1:
                 player_name, set_name, card_number, parallel_mode, specific_parallel, exclude_keywords
             )
             try:
-                with st.spinner("Pulling 240 recent sales & splitting into Raw / PSA 10 / PSA 9..."):
+                with st.spinner("Pulling 240 recent sales & filtering Raw / PSA 10 / PSA 9..."):
                     raw_json, quota = fetch_scrape_240_cached(COMPSNIPER_API_KEY, q_combined, relevance_flag="false")
                     st.session_state["last_quota"] = quota
-                    buckets, raw_count = parse_scrape_buckets(
+                    buckets, raw_count, outliers_removed = parse_scrape_buckets(
                         raw_json, fallback_raw_ship, fallback_slab_ship,
                         parallel_mode, specific_parallel, exclude_keywords, exclude_numbered,
                         player_name, set_name, card_number
@@ -939,6 +1011,7 @@ with tab1:
                         "exclude_numbered": exclude_numbered,
                         "raw_scanned": raw_count,
                         "buckets": buckets,
+                        "outliers_removed": outliers_removed,
                         "raw_json": raw_json,
                     }
             except Exception as e:
@@ -946,7 +1019,10 @@ with tab1:
 
     t1 = st.session_state.get("tab1_data")
     if t1:
-        st.caption(f"Scanned **{t1['raw_scanned']}** recent eBay sales | Query: `{t1['query']}`")
+        out_map = t1.get("outliers_removed") or {}
+        total_out_dropped = sum(out_map.values())
+        outlier_note = f" | Auto-dropped **{total_out_dropped}** suspected unlabeled parallel outlier(s)" if total_out_dropped > 0 else ""
+        st.caption(f"Scanned **{t1['raw_scanned']}** recent eBay sales{outlier_note} | Query: `{t1['query']}`")
 
         b_raw, b_10, b_9 = st.tabs([
             f"Raw Comps ({len(t1['buckets']['RAW'])})",
@@ -957,6 +1033,10 @@ with tab1:
         def render_bucket_editor(tab_obj, bucket_key, fallback_grade_arg):
             with tab_obj:
                 rows = t1["buckets"][bucket_key]
+                dropped_here = out_map.get(bucket_key, 0)
+                if dropped_here > 0:
+                    st.caption(f"Filtered out **{dropped_here}** severe price outlier(s) (>1.65x or <0.45x bucket median) before taking the latest 10.")
+
                 avg_tot, avg_item, kept_n = 0.0, 0.0, 0
                 if rows:
                     df_b = pd.DataFrame(rows)[
@@ -995,13 +1075,16 @@ with tab1:
                             with st.spinner(f"Pulling dedicated {bucket_key} comps..."):
                                 fb_json, quota = fetch_scrape_240_cached(COMPSNIPER_API_KEY, q_fb, relevance_flag="true")
                                 st.session_state["last_quota"] = quota
-                                fb_buckets, _ = parse_scrape_buckets(
+                                fb_buckets, _, fb_outliers = parse_scrape_buckets(
                                     fb_json, fallback_raw_ship, fallback_slab_ship,
                                     t1["parallel_mode"], t1["specific_parallel"],
                                     t1["exclude_keywords"], t1["exclude_numbered"],
                                     t1["player"], t1["set_name"], t1["card_number"]
                                 )
                                 t1["buckets"][bucket_key] = fb_buckets[bucket_key]
+                                if "outliers_removed" not in t1 or t1["outliers_removed"] is None:
+                                    t1["outliers_removed"] = {}
+                                t1["outliers_removed"][bucket_key] = fb_outliers[bucket_key]
                                 st.session_state["tab1_data"] = t1
                                 st.rerun()
                         except Exception as e:
@@ -1012,34 +1095,46 @@ with tab1:
         p10_avg_allin, p10_avg_item, p10_n = render_bucket_editor(b_10, "PSA 10", "PSA 10")
         p9_avg_allin, p9_avg_item, p9_n = render_bucket_editor(b_9, "PSA 9", "PSA 9")
 
-        # Optional 1-credit Gem Rate lookup (Strictly Tab 1 Raw-to-PSA only)
-        with st.expander("🏆 Optional: Pull Official PSA Gem Rate (1 Credit — Cert # is Most Accurate)", expanded=False):
-            g_left, g_right = st.columns(2)
-            with g_left:
-                cert_for_gem = st.text_input("Option A: Paste any PSA Cert # of this exact card", placeholder="e.g., 85123456", key=f"t1_cert_{t1['run_id']}").strip()
-                if st.button("Pull Gem Rate by Cert # (1 Credit)", key="btn_t1_cert"):
-                    if not cert_for_gem:
-                        st.warning("Enter a PSA Cert # first.")
-                    else:
-                        try:
-                            with st.spinner("Fetching /v1/psa/cert..."):
-                                cj, quota = fetch_psa_cert_cached(COMPSNIPER_API_KEY, cert_for_gem)
-                                st.session_state["last_quota"] = quota
-                                st.session_state["tab1_gem_data"] = parse_gem_rate_response(cj, source_kind="cert")
-                        except Exception as e:
-                            st.error(str(e))
-            with g_right:
-                default_psa_kw = build_default_psa_query(t1["set_name"], t1["player"], t1["card_number"], t1["specific_parallel"])
-                psa_kw_t1 = st.text_input("Option B: PSA Keyword or Spec ID", value=default_psa_kw, key=f"t1_psakw_{t1['run_id']}").strip()
-                if st.button("Pull Gem Rate by Keyword/Spec (1 Credit)", key="btn_t1_psakw"):
+        # --- 0-Credit GemRate Quick Lookup + Optional 1-Credit Cert Lookup ---
+        st.markdown("#### 🏆 Check Gem Rate (0 Credits via GemRate)")
+        gemrate_query = build_default_psa_query(
+            t1["set_name"], t1["player"], t1["card_number"], t1["specific_parallel"]
+        )
+        gr_col1, gr_col2 = st.columns([3, 1.5])
+        with gr_col1:
+            st.code(gemrate_query, language=None)
+        with gr_col2:
+            st.link_button(
+                "🔎 Open GemRate Search",
+                "https://www.gemrate.com/universal-search",
+                use_container_width=True,
+                help="Hover the left box to click Copy, open GemRate Universal Search, and paste."
+            )
+
+        with st.expander("Optional: Pull Official PSA Gem Rate by Cert # (1 Credit)", expanded=False):
+            cert_for_gem = st.text_input(
+                "Paste any PSA Cert # of this exact card",
+                placeholder="e.g., 85123456",
+                key=f"t1_cert_{t1['run_id']}"
+            ).strip()
+            if st.button("Pull Gem Rate by Cert # (1 Credit)", key="btn_t1_cert"):
+                if not cert_for_gem:
+                    st.warning("Enter a PSA Cert # first.")
+                else:
                     try:
-                        with st.spinner("Fetching /v1/psa/card..."):
-                            if psa_kw_t1.isdigit():
-                                pj, quota = fetch_psa_card_cached(COMPSNIPER_API_KEY, spec_id=psa_kw_t1)
-                            else:
-                                pj, quota = fetch_psa_card_cached(COMPSNIPER_API_KEY, keyword=psa_kw_t1)
+                        with st.spinner("Fetching /v1/psa/cert..."):
+                            cj, quota = fetch_psa_cert_cached(COMPSNIPER_API_KEY, cert_for_gem)
                             st.session_state["last_quota"] = quota
-                            st.session_state["tab1_gem_data"] = parse_gem_rate_response(pj, source_kind="card")
+                            parsed_gem = parse_gem_rate_response(cj, source_kind="cert")
+                            last_nm = t1["player"].split()[-1].lower() if t1["player"] else ""
+                            desc_low = (parsed_gem.get("description") or "").lower()
+                            if last_nm and desc_low and last_nm not in desc_low:
+                                st.warning(
+                                    f"Cert mismatch: PSA returned '{parsed_gem['description']}', "
+                                    f"which does not appear to match '{t1['player']}'. Gem Rate was not applied."
+                                )
+                            else:
+                                st.session_state["tab1_gem_data"] = parsed_gem
                     except Exception as e:
                         st.error(str(e))
 
@@ -1059,7 +1154,7 @@ with tab1:
         st.subheader("🧮 PSA Grading Breakdown & Verdict")
 
         gem_obj = st.session_state.get("tab1_gem_data")
-        default_gem = float(gem_obj["gem_rate"]) if (gem_obj and gem_obj.get("gem_rate") is not None) else 45.0
+        default_gem = float(gem_obj["gem_rate"]) if (gem_obj and gem_obj.get("gem_rate") is not None) else 40.0
 
         in1, in2, in3, in4 = st.columns(4)
         with in1:
@@ -1084,7 +1179,7 @@ with tab1:
             est_gem_rate = st.number_input(
                 "Est. Gem Rate (%)", value=min(100.0, max(0.0, default_gem)), min_value=0.0, max_value=100.0, step=1.0,
                 key=f"gem_in_{t1['run_id']}_{default_gem}",
-                help="Adjust higher if inspecting a sharp raw copy by eye, or pull official pop above."
+                help="Enter GemRate's PSA 10 % (subtract 5-15 pts for unseen online raw; cap at 65-75% for sharp in-hand copies)."
             )
 
         s1, s2, s3, s4 = st.columns([2, 1, 1, 1])
@@ -1130,7 +1225,6 @@ with tab1:
                 else ""
             )
 
-            # Clear GO / BORDERLINE / PASS Verdict
             if econ["profit_if_10"] <= 0 or econ["ev_profit"] <= 0:
                 reason_tail = (
                     "Even a PSA 10 loses money after fees."
