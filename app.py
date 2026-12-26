@@ -5,6 +5,7 @@ import base64
 import re
 import uuid
 import calendar
+from collections import Counter
 from datetime import datetime, date, timezone, timedelta
 from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
@@ -49,6 +50,17 @@ PSA_SET_PARALLEL_EXCLUDES = [
     "aqua", "yellow", "white", "fuchsia", "platinum", "bronze", "press proof",
     "superfractor", "printing plate", "cracked ice", "flash", "reactive", "die cut",
 ]
+
+TITLE_NOISE_WORDS = {
+    "psa", "bgs", "sgc", "cgc", "gem", "mint", "mt", "nm", "rc", "rookie",
+    "card", "cards", "base", "panini", "topps", "bowman", "upper", "deck",
+    "fleer", "donruss", "prizm", "optic", "select", "mosaic", "chrome",
+    "football", "baseball", "basketball", "hockey", "soccer", "nfl", "mlb",
+    "nba", "nhl", "series", "update", "flagship", "heritage", "finest",
+    "stadium", "club", "graded", "slab", "pop", "low", "hot", "invest",
+    "hof", "mvp", "super", "bowl", "rare", "clean", "sharp", "qb", "wr",
+    "rb", "sp", "ssp", "short", "print", "the", "and", "for", "with",
+}
 
 RAW_GRADING_EXCLUDES = [
     "psa", "bgs", "sgc", "cgc", "csg", "hga", "tag", "beckett", "graded", "slab", "slabbed"
@@ -101,6 +113,10 @@ WATCHLIST_COLUMNS = [
     "Max Buy ($)", "Min Profit %", "Gem Rate (%)", "Notes", "Updated"
 ]
 
+SHORTLIST_COLUMNS = [
+    "Player", "Set", "Card #", "Parallel Mode", "Specific Parallel", "Est. Gem Rate (%)"
+]
+
 
 def get_eastern_tz():
     try:
@@ -123,14 +139,17 @@ def load_secret(key_name):
 # --- Initialize Session State ---
 for state_key in (
     "tab1_data", "tab1_gem_data", "tab2_alt_data", "tab2_alt_search",
-    "tab3_psa_sets", "tab3_psa_set_raw", "tab3_batch_scores", "tab3_alt_recent",
-    "tab4_results", "last_quota"
+    "tab3_rel_data", "tab3_batch_scores", "tab3_radar_data",
+    "tab3_psa_sets", "tab3_psa_set_raw", "tab4_results", "last_quota"
 ):
     if state_key not in st.session_state:
         st.session_state[state_key] = None
 
 if "watchlist" not in st.session_state:
     st.session_state["watchlist"] = []
+
+if "tab3_shortlist" not in st.session_state:
+    st.session_state["tab3_shortlist"] = []
 
 for inp_k, inp_default in (
     ("top_player", ""),
@@ -153,7 +172,6 @@ def queue_top_card(player, card_set, card_num="", p_mode="Base Only", spec_par="
 
 
 def normalize_watchlist_df(df):
-    """Ensures uploaded or edited Watchlist DataFrames conform to WATCHLIST_COLUMNS."""
     if df is None or df.empty:
         return pd.DataFrame(columns=WATCHLIST_COLUMNS)
     out = df.copy()
@@ -177,8 +195,26 @@ def normalize_watchlist_df(df):
     return out
 
 
+def normalize_shortlist_df(df):
+    if df is None or df.empty:
+        return pd.DataFrame(columns=SHORTLIST_COLUMNS)
+    out = df.copy()
+    for col in SHORTLIST_COLUMNS:
+        if col not in out.columns:
+            if col == "Est. Gem Rate (%)":
+                out[col] = 40.0
+            elif col == "Parallel Mode":
+                out[col] = "Base Only"
+            else:
+                out[col] = ""
+    out = out[SHORTLIST_COLUMNS]
+    out["Est. Gem Rate (%)"] = pd.to_numeric(out["Est. Gem Rate (%)"], errors="coerce").fillna(40.0)
+    for str_col in ("Player", "Set", "Card #", "Parallel Mode", "Specific Parallel"):
+        out[str_col] = out[str_col].fillna("").astype(str)
+    return out
+
+
 def add_to_watchlist(row_dict):
-    """Adds or updates a Watchlist entry (deduping by Player + Set + Card # + Hunt Grade + Strategy)."""
     wl = list(st.session_state.get("watchlist") or [])
     new_row = {col: row_dict.get(col, "") for col in WATCHLIST_COLUMNS}
     new_row["Active"] = bool(row_dict.get("Active", True))
@@ -210,6 +246,36 @@ def add_to_watchlist(row_dict):
         wl.append(new_row)
     st.session_state["watchlist"] = wl
     return replaced
+
+
+def add_to_shortlist(row_dict):
+    sl = list(st.session_state.get("tab3_shortlist") or [])
+    new_row = {
+        "Player": str(row_dict.get("Player", "")).strip(),
+        "Set": str(row_dict.get("Set", "")).strip(),
+        "Card #": str(row_dict.get("Card #", "")).strip().lstrip("#"),
+        "Parallel Mode": str(row_dict.get("Parallel Mode", "Base Only")).strip() or "Base Only",
+        "Specific Parallel": str(row_dict.get("Specific Parallel", "")).strip(),
+        "Est. Gem Rate (%)": float(row_dict.get("Est. Gem Rate (%)", 40.0) or 40.0),
+    }
+    key_new = (
+        new_row["Player"].lower(),
+        new_row["Set"].lower(),
+        new_row["Card #"].lower(),
+        new_row["Specific Parallel"].lower(),
+    )
+    for existing in sl:
+        key_ex = (
+            str(existing.get("Player", "")).strip().lower(),
+            str(existing.get("Set", "")).strip().lower(),
+            str(existing.get("Card #", "")).strip().lstrip("#").lower(),
+            str(existing.get("Specific Parallel", "")).strip().lower(),
+        )
+        if key_ex == key_new:
+            return False
+    sl.append(new_row)
+    st.session_state["tab3_shortlist"] = sl
+    return True
 
 
 # --- Safe Parsing & Utility Helpers ---
@@ -433,7 +499,6 @@ def calc_flip_metrics(buy_cost, exit_price, fee_cfg, is_raw_item=False):
 
 
 def calc_max_buy_for_target(exit_price, target_pct, fee_cfg, profit_basis="Net Margin", is_raw_item=False):
-    """Returns max all-in buy cost to hit target_pct as either Net Margin (% of exit) or ROI (% of buy cost)."""
     if exit_price is None or exit_price <= 0:
         return 0.0
     _, _, net_proceeds = calc_flip_metrics(0.0, exit_price, fee_cfg, is_raw_item=is_raw_item)
@@ -443,13 +508,14 @@ def calc_max_buy_for_target(exit_price, target_pct, fee_cfg, profit_basis="Net M
 
 
 def calc_grading_economics(raw_buy, all_in_grade_cost, gem_rate_pct, psa10_exit, psa9_exit, fee_cfg, target_margin_pct):
-    """Computes 2-outcome PSA 10 / PSA 9 EV economics, Break-Even Gem Rate, and Max Raw Buy."""
+    """Computes 2-outcome PSA 10 / PSA 9 EV economics, Break-Even Gem Rate, PSA 9 recovery %, and Max Raw Buy."""
     total_cost = raw_buy + all_in_grade_cost
     _, _, net10 = calc_flip_metrics(0.0, psa10_exit, fee_cfg, is_raw_item=False)
     _, _, net9 = calc_flip_metrics(0.0, psa9_exit, fee_cfg, is_raw_item=False)
 
     profit_if_10 = round(net10 - total_cost, 2)
     profit_if_9 = round(net9 - total_cost, 2)
+    psa9_recovery_pct = round((net9 / total_cost) * 100.0, 1) if total_cost > 0 else 0.0
 
     gr = max(0.0, min(1.0, gem_rate_pct / 100.0))
     ev_gross = (gr * psa10_exit) + ((1.0 - gr) * psa9_exit)
@@ -487,6 +553,7 @@ def calc_grading_economics(raw_buy, all_in_grade_cost, gem_rate_pct, psa10_exit,
         "ev_gross": round(ev_gross, 2),
         "profit_if_10": profit_if_10,
         "profit_if_9": profit_if_9,
+        "psa9_recovery_pct": psa9_recovery_pct,
         "ev_profit": ev_profit,
         "ev_margin": ev_margin,
         "be_gem": be_gem,
@@ -514,12 +581,14 @@ def get_effective_excludes(exclude_csv, player="", card_set="", specific_paralle
 
 def build_scrape_query(player, card_set, card_num, mode, specific_parallel, exclude_csv, force_grade=""):
     """Builds a CompSniper /v1/scrape or eBay Browse API search query."""
-    parts = [player.strip()]
-    if card_set.strip():
+    parts = []
+    if player and player.strip():
+        parts.append(player.strip())
+    if card_set and card_set.strip():
         parts.append(card_set.strip())
-    if card_num.strip():
+    if card_num and card_num.strip():
         parts.append(card_num.strip().lstrip("#").strip())
-    if mode == "Specific Parallel" and specific_parallel.strip():
+    if mode == "Specific Parallel" and specific_parallel and specific_parallel.strip():
         parts.append(specific_parallel.strip())
     if force_grade and force_grade != "RAW_ONLY":
         parts.append(force_grade.strip())
@@ -584,7 +653,7 @@ def matches_card_identity(
         if not re.search(rf"(?<!/)(?:^|[\s#(-])#?\s*{re.escape(clean_num)}\b", title, re.IGNORECASE):
             return False
 
-    if mode == "Specific Parallel" and specific_parallel.strip():
+    if mode == "Specific Parallel" and specific_parallel and specific_parallel.strip():
         if not re.search(rf"\b{re.escape(specific_parallel.strip())}\b", full_text, re.IGNORECASE):
             return False
 
@@ -621,7 +690,6 @@ def matches_card_identity(
 
 
 def matches_grade_condition(title, hunt_condition, hunt_grade=""):
-    """Enforces Raw vs. exact target slab grade for Tab 4 live eBay hunting."""
     if not title:
         return False
     is_raw_hype = any(re.search(pat, title, re.IGNORECASE) for pat in RAW_HYPE_PATTERNS)
@@ -642,7 +710,6 @@ def matches_grade_condition(title, hunt_condition, hunt_grade=""):
 
 
 def classify_condition_bucket(title):
-    """Classifies a listing title cleanly into 'PSA 10', 'PSA 9', 'RAW', or 'OTHER'."""
     if not title:
         return "OTHER"
     is_raw_hype = any(re.search(pat, title, re.IGNORECASE) for pat in RAW_HYPE_PATTERNS)
@@ -659,7 +726,6 @@ def classify_condition_bucket(title):
 
 
 def filter_suspected_parallels(records, max_mult=1.65, min_mult=0.45, min_dollar_band=10.0):
-    """Removes severe price outliers against the full bucket median before slicing the latest 10."""
     if len(records) < 4:
         return records, 0
     med = float(pd.Series([r["Sold Price ($)"] for r in records]).median())
@@ -693,7 +759,64 @@ def tag_initial_outliers(records):
     return tagged
 
 
-# --- CompSniper Cached API Calls ---
+# --- Title Card-# & Player Hint Extractors (For Tab 3 Release Screener) ---
+def extract_card_num_from_title(title):
+    if not title:
+        return ""
+    cleaned = re.sub(r"\b(?:psa|bgs|sgc|cgc)\s*\d+(?:\.\d+)?\b", " ", title, flags=re.IGNORECASE)
+    cleaned = re.sub(r"/\d+\b", " ", cleaned)
+    m_hash = re.search(r"#\s*([A-Za-z]{0,4}-?\d{1,4}[A-Za-z]?)\b", cleaned)
+    if m_hash:
+        return m_hash.group(1).upper()
+    m_no = re.search(r"\b(?:no\.?|card)\s*#?\s*([A-Za-z]{0,4}-?\d{1,4}[A-Za-z]?)\b", cleaned, re.IGNORECASE)
+    if m_no:
+        return m_no.group(1).upper()
+    return ""
+
+
+def extract_player_hint_from_title(title, query_str=""):
+    """Extracts a short readable player/card hint by removing query words, card numbers, and noise."""
+    if not title:
+        return ""
+    q_words = set(re.findall(r"[a-z0-9]+", query_str.lower()))
+    s = re.sub(r"\b(?:psa|bgs|sgc|cgc)\s*\d+(?:\.\d+)?\b", " ", title, flags=re.IGNORECASE)
+    s = re.sub(r"#\s*[A-Za-z0-9-]+", " ", s)
+    s = re.sub(r"\b(?:19|20)\d{2}(?:-\d{2,4})?\b", " ", s)
+    tokens = re.findall(r"[A-Za-z][A-Za-z'.-]*", s)
+    kept = []
+    for tok in tokens:
+        low = tok.lower().strip(".-")
+        if len(low) <= 1 or low in TITLE_NOISE_WORDS or low in q_words:
+            continue
+        kept.append(tok)
+        if len(kept) >= 3:
+            break
+    return " ".join(kept) if kept else title[:35].strip()
+
+
+def extract_year_set_hint(title, player_query=""):
+    """Extracts a short Year + Set hint when scanning a single player across multiple sets."""
+    if not title:
+        return ""
+    yr_m = re.search(r"\b((?:19|20)\d{2}(?:-\d{2})?)\b", title)
+    yr = yr_m.group(1) if yr_m else ""
+    p_words = set(re.findall(r"[a-z]+", player_query.lower()))
+    s = re.sub(r"\b(?:psa|bgs|sgc|cgc)\s*\d+(?:\.\d+)?\b", " ", title, flags=re.IGNORECASE)
+    s = re.sub(r"#\s*[A-Za-z0-9-]+", " ", s)
+    s = re.sub(r"\b(?:19|20)\d{2}(?:-\d{2,4})?\b", " ", s)
+    tokens = re.findall(r"[A-Za-z]+", s)
+    set_words = []
+    for tok in tokens:
+        low = tok.lower()
+        if low in p_words or low in ("rc", "rookie", "card", "gem", "mint", "mt", "base", "graded"):
+            continue
+        set_words.append(tok)
+        if len(set_words) >= 3:
+            break
+    return f"{yr} {' '.join(set_words)}".strip()
+
+
+# --- CompSniper Cached API Calls (Strict count=240 on /v1/scrape) ---
 @st.cache_data(ttl=3600)
 def fetch_scrape_240_cached(api_key, query, relevance_flag="false"):
     params = {
@@ -722,7 +845,7 @@ def fetch_psa_sets_cached(api_key, keyword, year=""):
 
 @st.cache_data(ttl=86400)
 def fetch_psa_set_cached(api_key, heading_id):
-    return compsniper_get(api_key, "/v1/psa/set", {"headingId": str(heading_id).strip()}, timeout=50)
+    return compsniper_get(api_key, "/v1/psa/set", {"headingId": str(heading_id).strip()}, timeout=120)
 
 
 @st.cache_data(ttl=3600)
@@ -742,16 +865,6 @@ def fetch_alt_sales_cached(api_key, keyword="", asset_id="", grader="PSA", grade
     if grade:
         params["grade"] = str(grade)
     return compsniper_get(api_key, "/v1/alt/sales", params, timeout=60)
-
-
-@st.cache_data(ttl=3600)
-def fetch_alt_recent_sales_cached(api_key, category="football", count=250, grader="", grade=""):
-    params = {"category": category.strip().lower(), "count": str(int(count)), "page": "1"}
-    if grader and grader != "All":
-        params["grader"] = grader
-    if grade and grade.strip():
-        params["grade"] = grade.strip()
-    return compsniper_get(api_key, "/v1/alt/recent-sales", params, timeout=45)
 
 
 # --- eBay Browse API Helpers (Free — 0 CompSniper Credits) ---
@@ -859,6 +972,111 @@ def parse_scrape_buckets(
     return cleaned_buckets, len(items), outliers_removed, psa10_30d
 
 
+def parse_release_liquidity_240(
+    raw_data, scope_mode, query_text, p_mode, spec_parallel, exclude_csv,
+    exclude_numbered, min_price, max_price, min_sales, fee_cfg
+):
+    """
+    Groups 240 recent PSA 10 sales from a single Release or Player into liquid grading candidates.
+    """
+    payload = raw_data.get("data", raw_data) if isinstance(raw_data, dict) else {}
+    if not isinstance(payload, dict):
+        payload = {}
+    items = payload.get("items") or payload.get("results") or payload.get("listings") or []
+    cutoff_30d = datetime.now(timezone.utc) - timedelta(days=30)
+
+    is_release_mode = scope_mode.startswith("Single Release")
+    groups = {}
+    kept_sales = 0
+
+    for item in items:
+        if str(item.get("matchQuality", "")).strip().lower() == "similar":
+            continue
+        title = item.get("title", "")
+        subtitle = item.get("subtitle") or ""
+
+        if not matches_card_identity(
+            title, p_mode, spec_parallel, exclude_csv, exclude_numbered,
+            player="" if is_release_mode else query_text,
+            card_set=query_text if is_release_mode else "",
+            card_num="",
+            subtitle=subtitle,
+        ):
+            continue
+
+        if classify_condition_bucket(title) != "PSA 10":
+            continue
+
+        price, _ = extract_comp_price(item)
+        if price < min_price or price > max_price:
+            continue
+
+        sold_dt = parse_iso_date(item.get("endedAt") or item.get("soldDate") or item.get("date"))
+        c_num = extract_card_num_from_title(title)
+
+        if is_release_mode:
+            hint_player = extract_player_hint_from_title(title, query_text)
+            hint_set = query_text.strip()
+            g_key = f"#{c_num}" if c_num else hint_player.lower()
+        else:
+            hint_player = query_text.strip()
+            hint_set = extract_year_set_hint(title, query_text)
+            g_key = f"{hint_set.lower()}|#{c_num}" if c_num else hint_set.lower()
+
+        if not g_key:
+            continue
+
+        kept_sales += 1
+        if g_key not in groups:
+            groups[g_key] = {
+                "card_num": c_num,
+                "players": Counter(),
+                "sets": Counter(),
+                "prices": [],
+                "dates": [],
+                "sales_30d": 0,
+                "sample_title": title,
+            }
+        g = groups[g_key]
+        g["players"][hint_player] += 1
+        g["sets"][hint_set] += 1
+        g["prices"].append(price)
+        if sold_dt:
+            g["dates"].append(sold_dt.date())
+            if sold_dt >= cutoff_30d:
+                g["sales_30d"] += 1
+
+    rows = []
+    for _, g in groups.items():
+        cnt = len(g["prices"])
+        if cnt < min_sales:
+            continue
+        med_p = round(float(pd.Series(g["prices"]).median()), 2)
+        bd = calc_ebay_sale_breakdown(med_p, fee_cfg, is_raw_item=False)
+        top_player = g["players"].most_common(1)[0][0] if g["players"] else ""
+        top_set = g["sets"].most_common(1)[0][0] if g["sets"] else ""
+        latest_dt = max(g["dates"]).strftime("%Y-%m-%d") if g["dates"] else "N/A"
+        rows.append({
+            "Pick": False,
+            "Card #": g["card_num"],
+            "Player": top_player,
+            "Set": top_set,
+            "PSA 10 Sales": cnt,
+            "30d Sales": g["sales_30d"],
+            "Median PSA 10 ($)": med_p,
+            "Low ($)": round(min(g["prices"]), 2),
+            "High ($)": round(max(g["prices"]), 2),
+            "Est. PSA 10 Net ($)": bd["net_proceeds"],
+            "Latest": latest_dt,
+            "Sample Title": g["sample_title"],
+        })
+
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values(by=["PSA 10 Sales", "Median PSA 10 ($)"], ascending=[False, False]).reset_index(drop=True)
+    return df, len(items), kept_sales
+
+
 def parse_gem_rate_response(raw_data, source_kind="cert"):
     payload = raw_data.get("data", raw_data) if isinstance(raw_data, dict) else {}
     if not isinstance(payload, dict):
@@ -899,7 +1117,6 @@ def parse_gem_rate_response(raw_data, source_kind="cert"):
 
 
 def parse_psa_sets_list(raw_sets):
-    """Parses /v1/psa/sets into selectable (headingId, label, set_name) tuples."""
     payload = raw_sets.get("data", raw_sets) if isinstance(raw_sets, dict) else {}
     items = payload if isinstance(payload, list) else (
         payload.get("sets") or payload.get("items") or payload.get("results") or []
@@ -925,8 +1142,7 @@ def parse_psa_sets_list(raw_sets):
     return out
 
 
-def parse_psa_set_cards(raw_set, set_name_hint="", base_only=True, min_pop=200, min_gem_pct=45.0, player_filter=""):
-    """Parses /v1/psa/set population rows and filters for liquid, high-gem grading targets."""
+def parse_psa_set_cards(raw_set, set_name_hint="", base_only=True, min_pop=100, min_gem_pct=40.0):
     payload = raw_set.get("data", raw_set) if isinstance(raw_set, dict) else {}
     if not isinstance(payload, dict):
         payload = {}
@@ -948,9 +1164,6 @@ def parse_psa_set_cards(raw_set, set_name_hint="", base_only=True, min_pop=200, 
         full_desc = f"{desc} {variety}".strip()
         c_num = str(first_not_none(c.get("cardNumber"), c.get("number"), "")).lstrip("#").strip()
 
-        if player_filter and player_filter.lower() not in full_desc.lower():
-            continue
-
         if base_only:
             if variety and variety.lower() not in ("base", "none"):
                 continue
@@ -959,29 +1172,20 @@ def parse_psa_set_cards(raw_set, set_name_hint="", base_only=True, min_pop=200, 
             if any(re.search(rf"\b{re.escape(w)}\b", full_desc, re.IGNORECASE) for w in active_excludes):
                 continue
 
-        # Extract pop counts defensively across common /v1/psa/set layouts
         grades = c.get("grades") or c.get("population") or {}
         pop_10 = clean_float(first_not_none(c.get("psa10"), c.get("grade10"), c.get("pop10")))
-        pop_9 = clean_float(first_not_none(c.get("psa9"), c.get("grade9"), c.get("pop9")))
         total_pop = clean_float(first_not_none(c.get("total"), c.get("totalGraded"), c.get("totalPop")))
 
         if isinstance(grades, dict):
             if pop_10 is None:
                 pop_10 = clean_float(first_not_none(grades.get("10"), grades.get("psa10"), grades.get("PSA 10"), grades.get("grade10")))
-            if pop_9 is None:
-                pop_9 = clean_float(first_not_none(grades.get("9"), grades.get("psa9"), grades.get("PSA 9"), grades.get("grade9")))
             if total_pop is None:
                 total_pop = clean_float(first_not_none(grades.get("total"), grades.get("totalGraded")))
         elif isinstance(grades, list):
             for entry in grades:
-                if not isinstance(entry, dict):
-                    continue
-                g_lbl = str(entry.get("grade", "")).lower().replace("psa", "").strip()
-                cnt = clean_float(first_not_none(entry.get("count"), entry.get("pop"), entry.get("population")))
-                if g_lbl == "10" and pop_10 is None:
-                    pop_10 = cnt
-                elif g_lbl == "9" and pop_9 is None:
-                    pop_9 = cnt
+                if isinstance(entry, dict) and str(entry.get("grade", "")).lower().replace("psa", "").strip() == "10":
+                    pop_10 = clean_float(first_not_none(entry.get("count"), entry.get("pop"), entry.get("population")))
+                    break
 
         gem_rate = clean_float(first_not_none(c.get("gemRate"), c.get("psa10GemRate")))
         if gem_rate is not None and 0 < gem_rate <= 1.0:
@@ -998,73 +1202,15 @@ def parse_psa_set_cards(raw_set, set_name_hint="", base_only=True, min_pop=200, 
             "Set": set_title,
             "Card #": c_num,
             "Card / Player": desc,
-            "Variety": variety or "Base",
             "Total Pop": int(total_pop),
             "PSA 10 Pop": int(pop_10) if pop_10 is not None else 0,
-            "PSA 9 Pop": int(pop_9) if pop_9 is not None else 0,
             "Gem Rate (%)": round(gem_rate, 1),
-            "Spec ID": str(first_not_none(c.get("specId"), c.get("id"), "")),
         })
 
     df = pd.DataFrame(rows)
     if not df.empty:
         df = df.sort_values(by=["Total Pop", "Gem Rate (%)"], ascending=[False, False]).reset_index(drop=True)
     return df, set_title, len(cards)
-
-
-def parse_alt_recent_sales(raw_recent):
-    """Groups /v1/alt/recent-sales rows by card + grade to rank the most liquid cards right now."""
-    payload = raw_recent.get("data", raw_recent) if isinstance(raw_recent, dict) else {}
-    if not isinstance(payload, dict):
-        payload = {}
-    items = payload.get("items") or payload.get("sales") or payload.get("results") or []
-    rows = []
-    if isinstance(items, list):
-        for s in items:
-            if not isinstance(s, dict):
-                continue
-            price = clean_float(first_not_none(s.get("price"), s.get("priceUsd"), s.get("soldPrice"), s.get("amount")))
-            if price is None or price <= 0:
-                continue
-            card_obj = s.get("card") or s.get("asset") or {}
-            name = str(first_not_none(
-                s.get("name"), s.get("title"), s.get("cardName"), s.get("description"),
-                card_obj.get("name") if isinstance(card_obj, dict) else None,
-                card_obj.get("title") if isinstance(card_obj, dict) else None,
-                ""
-            )).strip()
-            if not name:
-                continue
-            grader = str(first_not_none(s.get("grader"), s.get("gradingCompany"), "RAW")).upper()
-            grade = str(first_not_none(s.get("grade"), "")).strip()
-            grade_lbl = f"{grader} {grade}".strip() if grader != "RAW" else "RAW"
-            dt = parse_iso_date(first_not_none(s.get("soldDate"), s.get("date"), s.get("saleDate"), s.get("endedAt")))
-            rows.append({
-                "Card": name,
-                "Grade": grade_lbl,
-                "Price ($)": round(price, 2),
-                "Date": dt.date() if dt else date.today(),
-                "Venue": str(first_not_none(s.get("venue"), s.get("marketplace"), "Alt")).upper(),
-            })
-
-    if not rows:
-        return pd.DataFrame(), pd.DataFrame()
-    df_raw = pd.DataFrame(rows)
-    grouped = (
-        df_raw.groupby(["Card", "Grade"], as_index=False)
-        .agg(
-            Sales=("Price ($)", "count"),
-            Median=("Price ($)", "median"),
-            Low=("Price ($)", "min"),
-            High=("Price ($)", "max"),
-            Latest=("Date", "max"),
-        )
-        .rename(columns={"Median": "Median ($)", "Low": "Low ($)", "High": "High ($)"})
-        .sort_values(by=["Sales", "Median ($)"], ascending=[False, False])
-        .reset_index(drop=True)
-    )
-    grouped["Median ($)"] = grouped["Median ($)"].round(2)
-    return grouped, df_raw
 
 
 # --- Alt Sales & 2-2-2 Price Channel Engine ---
@@ -1328,7 +1474,7 @@ with st.sidebar:
         st.caption(" | ".join(parts))
 
     st.divider()
-    st.header("🔑 eBay Browse API (Tab 4 — Free)")
+    st.header("🔑 eBay Browse API (Tabs 3C & 4 — Free)")
     EBAY_APP_ID = st.text_input(
         "eBay App ID (Client ID)", value=load_secret("EBAY_APP_ID"), type="password"
     ).strip()
@@ -1477,7 +1623,7 @@ if player_name.strip() and set_name.strip():
 tab1, tab2, tab3, tab4 = st.tabs([
     "💎 Tab 1: Raw-to-PSA Grading Check",
     "📈 Tab 2: 2-Year Channel & 3–6 Mo Outlook",
-    "🔭 Tab 3: Grading Discovery Scanner",
+    "🔭 Tab 3: Grading Discovery & Liquidity",
     "🎯 Tab 4: Live BIN & Auction Flip Hunter (Free)"
 ])
 
@@ -1771,7 +1917,7 @@ with tab1:
             k1, k2, k3, k4, k5 = st.columns(5)
             k1.metric("All-In Cost", f"${econ['total_cost']:.2f}", f"Raw ${raw_buy_cost:.2f} + Grade ${all_in_grade:.2f}")
             k2.metric("If PSA 10 (Net)", f"${econ['profit_if_10']:+.2f}", f"Net proceeds ${econ['net10']:.2f}")
-            k3.metric("If PSA 9 (Net)", f"${econ['profit_if_9']:+.2f}", f"Net proceeds ${econ['net9']:.2f}")
+            k3.metric("If PSA 9 (Net)", f"${econ['profit_if_9']:+.2f}", f"Recovers {econ['psa9_recovery_pct']:.0f}% of cost")
             k4.metric("Expected Value (EV)", f"${econ['ev_profit']:+.2f}", f"{econ['ev_margin']:+.1f}% margin @ {est_gem_rate:.0f}% gem")
             k5.metric("Break-Even Gem Rate", be_gem_str, f"Max raw buy: ${econ['max_raw_buy']:.2f}")
 
@@ -1779,7 +1925,6 @@ with tab1:
                 f"Simplified 2-outcome PSA 10 / PSA 9 model (a PSA 8 or lower reduces real EV). {FEE_SUMMARY_CAPTION}"
             )
 
-            # 1-Click Add to Watchlist (for hunting Raw copies in Tab 4)
             if st.button("➕ Add Raw-to-PSA Target to Watchlist (Hunt Raw in Tab 4)", key=f"wl_add_t1_{t1['run_id']}"):
                 replaced = add_to_watchlist({
                     "Active": True,
@@ -1814,6 +1959,7 @@ with tab1:
                         flg.append("⚠️ Upcharge")
                     if t["name"] == "Bulk" and sub_size < 15:
                         flg.append("⚠️ 15+ min")
+                    be_str_t = f"{e_t['be_gem']:.1f}%" if e_t["be_gem"] is not None else ">100%"
                     comp_rows.append({
                         "PSA Tier": t["name"],
                         "Tier Fee ($)": t["price"],
@@ -1824,7 +1970,7 @@ with tab1:
                         "EV Profit ($)": e_t["ev_profit"],
                         "EV Margin (%)": e_t["ev_margin"],
                         "Max Raw Buy ($)": e_t["max_raw_buy"],
-                        "Break-Even Gem": f"{e_t['be_gem']:.1f}%" if e_t["be_gem"] is not None else ">100%",
+                        "Break-Even Gem": be_str_t,
                         "Notes": " | ".join(flg) if flg else t["note"],
                     })
                 st.dataframe(
@@ -2000,7 +2146,6 @@ with tab2:
             cm5.metric("2-Year Sales Analyzed", f"{len(df_2y)}", cm5_sub)
             st.caption(FEE_SUMMARY_CAPTION)
 
-            # 1-Click Add to Watchlist (for hunting in Tab 4)
             if st.button("➕ Add Flip Target to Watchlist (Hunt in Tab 4)", key=f"wl_add_t2_{t2['run_id']}"):
                 wl_player = t2["player"] or t2["matched_name"] or t2["keyword"]
                 replaced = add_to_watchlist({
@@ -2118,314 +2263,488 @@ with tab2:
 
 
 # =====================================================================
-# TAB 3: LIQUID RAW-TO-PSA GRADING DISCOVERY SCANNER
+# TAB 3: LIQUIDITY-FIRST GRADING DISCOVERY (INVERTED FUNNEL)
 # =====================================================================
 with tab3:
     st.caption(
-        "Discover high-pop, high-gem, fast-moving grading targets across an entire release (**1 credit per set**, cached 24h) "
-        "or scan an entire sport's recent sales leaderboard (**1 credit**), then batch-price your top candidates."
+        "Screen **Liquidity + Spread + Break-Even Gem Rate first** using fast 240-sale calls (no timeouts), "
+        "then verify Gem Rate at **0 credits on GemRate** only for the winners that clear your math."
     )
 
-    disc_sub1, disc_sub2 = st.tabs([
-        "🏆 Set-Wide PSA Gem Rate & Pop Filter (/v1/psa/set)",
-        "⚡ Sport-Wide Liquidity Leaderboard (/v1/alt/recent-sales)"
+    disc_t1, disc_t2, disc_t3 = st.tabs([
+        "1️⃣ Release / Player Liquidity Screener (1 Credit)",
+        "2️⃣ Shortlist Batch Spread & Break-Even Screener",
+        "3️⃣ Free High-Bid Auction Radar (0 Credits)"
     ])
 
-    # --- Sub-Tab 3A: Set-Wide PSA Gem Rate Scanner ---
-    with disc_sub1:
-        ds1, ds2, ds3 = st.columns([2.5, 1, 1.5])
-        with ds1:
-            set_search_kw = st.text_input("Search PSA Set Name", placeholder="e.g., Panini Prizm Football or Topps Chrome", key="t3_set_kw")
-        with ds2:
-            set_search_yr = st.text_input("Year (Opt)", placeholder="e.g., 2020", key="t3_set_yr")
-        with ds3:
+    # --- Tool 3A: Release / Player PSA 10 Liquidity Screener (1 Credit, count=240) ---
+    with disc_t1:
+        st.caption(
+            "Scans **240 recent PSA 10 sales** for a single release (e.g., `2020 Prizm Football` or `2024 Topps Chrome`) "
+            "or a single player (e.g., `Jayden Daniels`), filters out parallels and low-dollar commons, and groups repeat sales to show real liquidity."
+        )
+
+        r1, r2, r3 = st.columns([2.2, 1.4, 1.4])
+        with r1:
+            rel_query = st.text_input("Release / Set OR Player Name", placeholder="e.g., 2020 Prizm Football or Jayden Daniels", key="t3_rel_q")
+        with r2:
+            rel_scope = st.selectbox("Grouping Mode", ["Single Release / Set", "Single Player (Multi-Set)"], index=0, key="t3_rel_scope")
+        with r3:
+            rel_pmode = st.selectbox("Parallel Filter", ["Base Only", "Specific Parallel", "All Parallels"], index=0, key="t3_rel_pm")
+
+        rel_spec_par = ""
+        if rel_pmode == "Specific Parallel":
+            rel_spec_par = st.text_input("Target Parallel", placeholder="e.g., Silver, Refractor", key="t3_rel_sp")
+
+        r4, r5, r6, r7 = st.columns([1, 1, 1, 1.5])
+        with r4:
+            rel_min_p = st.number_input("Min PSA 10 Price ($)", min_value=10.0, value=65.0, step=10.0, key="t3_rel_minp",
+                                        help="Filters out low-dollar slabs that cannot clear PSA Bulk + fees.")
+        with r5:
+            rel_max_p = st.number_input("Max PSA 10 Price ($)", min_value=50.0, value=500.0, step=50.0, key="t3_rel_maxp",
+                                        help="$500 matches PSA Bulk / Value max insured value.")
+        with r6:
+            rel_min_sales = st.number_input("Min Repeat Sales", min_value=1, max_value=20, value=2, step=1, key="t3_rel_mins")
+        with r7:
             st.write("")
             st.write("")
-            if st.button("1. Find PSA Sets (1 Credit)", key="btn_t3_sets"):
+            if st.button("Scan 240 Recent PSA 10 Sales (1 Credit)", type="primary", key="btn_t3_rel_scan"):
+                if not COMPSNIPER_API_KEY:
+                    st.error("Add COMPSNIPER_API_KEY in the sidebar first.")
+                elif not rel_query.strip():
+                    st.warning("Enter a Release/Set or Player Name first.")
+                else:
+                    excl_str = DEFAULT_BASE_EXCLUDES if rel_pmode == "Base Only" else (
+                        "auto, autograph, printing plate" if rel_pmode == "Specific Parallel" else ""
+                    )
+                    q_rel = build_scrape_query(
+                        player="" if rel_scope.startswith("Single Release") else rel_query,
+                        card_set=rel_query if rel_scope.startswith("Single Release") else "",
+                        card_num="",
+                        mode=rel_pmode,
+                        specific_parallel=rel_spec_par,
+                        exclude_csv=excl_str,
+                        force_grade="PSA 10",
+                    )
+                    try:
+                        with st.spinner("Scanning 240 recent PSA 10 sales & grouping by card..."):
+                            rel_json, quota = fetch_scrape_240_cached(COMPSNIPER_API_KEY, q_rel, relevance_flag="false")
+                            st.session_state["last_quota"] = quota
+                            df_rel, scanned_n, kept_n = parse_release_liquidity_240(
+                                rel_json, rel_scope, rel_query.strip(), rel_pmode, rel_spec_par.strip(),
+                                excl_str, rel_pmode in ("Base Only", "Specific Parallel"),
+                                rel_min_p, rel_max_p, int(rel_min_sales), FEE_CFG
+                            )
+                            st.session_state["tab3_rel_data"] = {
+                                "run_id": uuid.uuid4().hex[:8],
+                                "query": q_rel,
+                                "pmode": rel_pmode,
+                                "spec_par": rel_spec_par.strip(),
+                                "scanned": scanned_n,
+                                "kept": kept_n,
+                                "df": df_rel,
+                            }
+                    except Exception as e:
+                        st.error(str(e))
+
+        t3_rel = st.session_state.get("tab3_rel_data")
+        if t3_rel:
+            df_rel = t3_rel["df"]
+            st.caption(
+                f"Scanned **{t3_rel['scanned']}** sales → **{t3_rel['kept']}** clean PSA 10 sales in price range → "
+                f"**{len(df_rel)}** liquid card group(s) | Query: `{t3_rel['query']}`"
+            )
+            if not df_rel.empty:
+                ed_rel = st.data_editor(
+                    df_rel,
+                    key=f"ed_t3_rel_{t3_rel['run_id']}",
+                    column_config={
+                        "Pick": st.column_config.CheckboxColumn("Pick?", default=False),
+                        "Median PSA 10 ($)": st.column_config.NumberColumn(format="$%.2f"),
+                        "Low ($)": st.column_config.NumberColumn(format="$%.2f"),
+                        "High ($)": st.column_config.NumberColumn(format="$%.2f"),
+                        "Est. PSA 10 Net ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    },
+                    disabled=["Card #", "PSA 10 Sales", "30d Sales", "Median PSA 10 ($)", "Low ($)", "High ($)", "Est. PSA 10 Net ($)", "Latest", "Sample Title"],
+                    hide_index=True,
+                    use_container_width=True,
+                )
+                st.caption("Tip: You can edit the auto-extracted **Player** or **Set** cells right in the table before sending checked rows to the Batch Shortlist.")
+
+                picked_rel = ed_rel[ed_rel["Pick"].fillna(False)]
+                rb1, rb2 = st.columns(2)
+                with rb1:
+                    if st.button(f"➕ Send {len(picked_rel)} Checked Card(s) to Batch Shortlist (Tool 2)", key=f"btn_rel_to_sl_{t3_rel['run_id']}"):
+                        if picked_rel.empty:
+                            st.warning("Check at least one row in the Pick? column first.")
+                        else:
+                            added_c = 0
+                            for _, pr in picked_rel.iterrows():
+                                if add_to_shortlist({
+                                    "Player": pr["Player"],
+                                    "Set": pr["Set"],
+                                    "Card #": pr["Card #"],
+                                    "Parallel Mode": t3_rel["pmode"],
+                                    "Specific Parallel": t3_rel["spec_par"],
+                                    "Est. Gem Rate (%)": 40.0,
+                                }):
+                                    added_c += 1
+                            st.success(f"Added {added_c} card(s) to the Batch Shortlist! Switch to sub-tab 2️⃣ to score spreads & break-even gem rates.")
+                with rb2:
+                    if st.button("↗️ Send First Checked Card to Top Bar (Then Run Tab 1)", key=f"btn_rel_to_t1_{t3_rel['run_id']}"):
+                        if picked_rel.empty:
+                            st.warning("Check a row in the Pick? column first.")
+                        else:
+                            first_r = picked_rel.iloc[0]
+                            queue_top_card(
+                                player=first_r["Player"],
+                                card_set=first_r["Set"],
+                                card_num=first_r["Card #"],
+                                p_mode=t3_rel["pmode"],
+                                spec_par=t3_rel["spec_par"],
+                            )
+                            st.rerun()
+            else:
+                st.info("No grouped PSA 10 cards matched your price range and minimum repeat sales. Try lowering Min Repeat Sales to 1 or widening the price range.")
+
+    # --- Tool 3B: Shortlist Batch Spread & Break-Even Gem Rate Screener ---
+    with disc_t2:
+        st.caption(
+            "Batch-evaluates each card in your shortlist (**1 CompSniper credit per card**, `count=240`) and ranks by "
+            "**Break-Even Gem Rate**, **PSA 9 downside recovery**, **30-day PSA 10 velocity**, and **EV Profit**."
+        )
+
+        sl_b1, sl_b2 = st.columns([1.8, 3])
+        with sl_b1:
+            if st.button("➕ Load Sample Shortlist (3 Cards)", key="btn_t3_sample_sl"):
+                for samp in [
+                    {"Player": "Joe Burrow", "Set": "2020 Prizm", "Card #": "307", "Parallel Mode": "Base Only", "Specific Parallel": "", "Est. Gem Rate (%)": 45.0},
+                    {"Player": "Justin Herbert", "Set": "2020 Prizm", "Card #": "325", "Parallel Mode": "Base Only", "Specific Parallel": "", "Est. Gem Rate (%)": 45.0},
+                    {"Player": "Aaron Judge", "Set": "2021 Topps", "Card #": "99", "Parallel Mode": "Base Only", "Specific Parallel": "", "Est. Gem Rate (%)": 45.0},
+                ]:
+                    add_to_shortlist(samp)
+                st.rerun()
+        with sl_b2:
+            st.caption("Add cards directly below (click the bottom empty row) or send them from sub-tab 1️⃣.")
+
+        sl_df_curr = normalize_shortlist_df(pd.DataFrame(st.session_state.get("tab3_shortlist") or []))
+        ed_sl = st.data_editor(
+            sl_df_curr,
+            key="t3_shortlist_editor",
+            num_rows="dynamic",
+            column_config={
+                "Parallel Mode": st.column_config.SelectboxColumn("Parallel Mode", options=["Base Only", "Specific Parallel", "All Parallels"], default="Base Only"),
+                "Est. Gem Rate (%)": st.column_config.NumberColumn(min_value=1.0, max_value=100.0, step=1.0, format="%.1f%%"),
+            },
+            hide_index=True,
+            use_container_width=True,
+        )
+        valid_sl_rows = [
+            r for r in normalize_shortlist_df(ed_sl).to_dict(orient="records")
+            if str(r.get("Player", "")).strip() and str(r.get("Set", "")).strip()
+        ]
+        st.session_state["tab3_shortlist"] = normalize_shortlist_df(ed_sl).to_dict(orient="records")
+
+        bs1, bs2, bs3, bs4 = st.columns([1.5, 1, 1, 1.8])
+        with bs1:
+            batch_tier_name = st.selectbox("PSA Tier", ["Bulk", "Value", "Standard", "Priority"], index=0, key="t3_btier")
+        with bs2:
+            batch_sub_sz = st.number_input("Cards in Sub", min_value=1, max_value=100, value=15, step=1, key="t3_bsub")
+        with bs3:
+            batch_in_ship = st.number_input("Inbound Ship ($)", min_value=0.0, value=1.50, step=0.50, key="t3_binsh")
+        with bs4:
+            st.write("")
+            st.write("")
+            if st.button(f"⚡ Batch-Score {len(valid_sl_rows)} Card(s) ({len(valid_sl_rows)} Credits)", type="primary", key="btn_t3_batch_run"):
                 if not COMPSNIPER_API_KEY:
                     st.error("Add COMPSNIPER_API_KEY first.")
-                elif not set_search_kw.strip():
-                    st.warning("Enter a PSA set keyword first.")
+                elif not valid_sl_rows:
+                    st.warning("Add at least one card with Player and Set to the shortlist above.")
+                else:
+                    tier_b = PSA_TIER_MAP[batch_tier_name]
+                    scored = []
+                    prog = st.progress(0.0, text="Scoring shortlist...")
+                    for step_i, crow in enumerate(valid_sl_rows):
+                        p_nm = str(crow["Player"]).strip()
+                        s_nm = str(crow["Set"]).strip()
+                        c_nm = str(crow["Card #"]).strip().lstrip("#")
+                        pm_nm = str(crow["Parallel Mode"]).strip() or "Base Only"
+                        sp_nm = str(crow["Specific Parallel"]).strip()
+                        g_est = float(crow["Est. Gem Rate (%)"] or 40.0)
+                        excl_b = DEFAULT_BASE_EXCLUDES if pm_nm == "Base Only" else (
+                            "auto, autograph, printing plate" if pm_nm == "Specific Parallel" else ""
+                        )
+                        q_b = build_scrape_query(p_nm, s_nm, c_nm, pm_nm, sp_nm, excl_b)
+                        gr_q = build_default_psa_query(s_nm, p_nm, c_nm, sp_nm)
+                        try:
+                            r_json, quota = fetch_scrape_240_cached(COMPSNIPER_API_KEY, q_b, relevance_flag="false")
+                            st.session_state["last_quota"] = quota
+                            b_map, _, _, p10_vel = parse_scrape_buckets(
+                                r_json, fallback_raw_ship, fallback_slab_ship,
+                                pm_nm, sp_nm, excl_b, pm_nm in ("Base Only", "Specific Parallel"),
+                                p_nm, s_nm, c_nm
+                            )
+                            raw_vals = [x["Total ($)"] for x in b_map["RAW"] if x.get("Include", True)]
+                            p10_vals = [x["Sold Price ($)"] for x in b_map["PSA 10"] if x.get("Include", True)]
+                            p9_vals = [x["Sold Price ($)"] for x in b_map["PSA 9"] if x.get("Include", True)]
+
+                            raw_c = round(sum(raw_vals) / len(raw_vals), 2) if raw_vals else 0.0
+                            p10_c = round(sum(p10_vals) / len(p10_vals), 2) if p10_vals else 0.0
+                            p9_c = round(sum(p9_vals) / len(p9_vals), 2) if p9_vals else 0.0
+
+                            r_ship_c, _ = calc_psa_return_ship_per_card(batch_sub_sz, p10_c)
+                            grade_allin = round(tier_b["price"] + r_ship_c + batch_in_ship, 2)
+                            ev_d = calc_grading_economics(
+                                raw_c, grade_allin, g_est, p10_c, p9_c, FEE_CFG, target_margin_pct
+                            )
+                            be_val = ev_d["be_gem"]
+                            verdict = (
+                                "✅ GO" if (ev_d["ev_profit"] > 0 and ev_d["ev_margin"] >= target_margin_pct and p10_c > 0)
+                                else ("🟡 BORDERLINE" if (ev_d["ev_profit"] > 0 and p10_c > 0) else "🛑 PASS")
+                            )
+                            scored.append({
+                                "Verdict": verdict,
+                                "Player": p_nm,
+                                "Set": s_nm,
+                                "Card #": c_nm,
+                                "Parallel Mode": pm_nm,
+                                "Specific Parallel": sp_nm,
+                                "Raw Avg ($)": raw_c,
+                                "PSA 10 ($)": p10_c,
+                                "PSA 9 ($)": p9_c,
+                                "PSA 9 Recov (%)": ev_d["psa9_recovery_pct"],
+                                "BE Gem (%)": be_val if be_val is not None else 999.0,
+                                "Est. Gem (%)": g_est,
+                                "EV Profit ($)": ev_d["ev_profit"],
+                                "EV Margin (%)": ev_d["ev_margin"],
+                                "Max Raw Buy ($)": ev_d["max_raw_buy"],
+                                "PSA10 30d Sales": p10_vel,
+                                "GemRate Query": gr_q,
+                            })
+                        except Exception as e:
+                            scored.append({
+                                "Verdict": f"Err: {str(e)[:35]}",
+                                "Player": p_nm, "Set": s_nm, "Card #": c_nm,
+                                "Parallel Mode": pm_nm, "Specific Parallel": sp_nm,
+                                "Raw Avg ($)": 0.0, "PSA 10 ($)": 0.0, "PSA 9 ($)": 0.0,
+                                "PSA 9 Recov (%)": 0.0, "BE Gem (%)": 999.0, "Est. Gem (%)": g_est,
+                                "EV Profit ($)": 0.0, "EV Margin (%)": 0.0, "Max Raw Buy ($)": 0.0,
+                                "PSA10 30d Sales": 0, "GemRate Query": gr_q,
+                            })
+                        prog.progress((step_i + 1) / len(valid_sl_rows), text=f"Scored {step_i + 1}/{len(valid_sl_rows)}: {p_nm}")
+                    prog.empty()
+                    st.session_state["tab3_batch_scores"] = scored
+
+        if st.session_state.get("tab3_batch_scores"):
+            st.markdown("#### 🎯 Ranked Grading Candidates (Lowest Break-Even Gem Rate & Strongest EV)")
+            sort_choice = st.radio("Sort Results By:", ["Lowest Break-Even Gem Rate", "Highest EV Profit ($)", "Highest 30d PSA 10 Sales"], horizontal=True, key="t3_bsort")
+            df_bs = pd.DataFrame(st.session_state["tab3_batch_scores"])
+            if sort_choice.startswith("Lowest"):
+                df_bs = df_bs.sort_values(by=["BE Gem (%)", "EV Profit ($)"], ascending=[True, False])
+            elif sort_choice.startswith("Highest EV"):
+                df_bs = df_bs.sort_values(by="EV Profit ($)", ascending=False)
+            else:
+                df_bs = df_bs.sort_values(by=["PSA10 30d Sales", "EV Profit ($)"], ascending=[False, False])
+
+            df_bs_disp = df_bs.copy()
+            df_bs_disp["BE Gem (%)"] = df_bs_disp["BE Gem (%)"].apply(lambda x: None if x >= 999.0 else x)
+
+            st.dataframe(
+                df_bs_disp.drop(columns=["Parallel Mode", "Specific Parallel"]),
+                column_config={
+                    "Raw Avg ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "PSA 10 ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "PSA 9 ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "PSA 9 Recov (%)": st.column_config.NumberColumn(format="%.0f%%"),
+                    "BE Gem (%)": st.column_config.NumberColumn(format="%.1f%%"),
+                    "Est. Gem (%)": st.column_config.NumberColumn(format="%.1f%%"),
+                    "EV Profit ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "EV Margin (%)": st.column_config.NumberColumn(format="%.1f%%"),
+                    "Max Raw Buy ($)": st.column_config.NumberColumn(format="$%.2f"),
+                },
+                hide_index=True,
+                use_container_width=True,
+            )
+
+            bw1, bw2 = st.columns([2, 1.5])
+            with bw1:
+                go_rows = df_bs[df_bs["EV Profit ($)"] > 0]
+                if not go_rows.empty:
+                    if st.button(f"➕ Add All {len(go_rows)} Positive-EV Target(s) to Watchlist (Hunt Raw in Tab 4)", key="btn_t3_add_go"):
+                        for _, gr_row in go_rows.iterrows():
+                            be_note = f"{gr_row['BE Gem (%)']:.1f}%" if gr_row["BE Gem (%)"] < 999.0 else ">100%"
+                            add_to_watchlist({
+                                "Active": True,
+                                "Strategy": "Buy Raw -> PSA",
+                                "Player": gr_row["Player"],
+                                "Set": gr_row["Set"],
+                                "Card #": gr_row["Card #"],
+                                "Parallel Mode": gr_row["Parallel Mode"],
+                                "Specific Parallel": gr_row["Specific Parallel"],
+                                "Hunt Condition": "Raw (Ungraded)",
+                                "Hunt Grade": "",
+                                "Est. Exit ($)": gr_row["PSA 10 ($)"],
+                                "Max Buy ($)": gr_row["Max Raw Buy ($)"],
+                                "Min Profit %": target_margin_pct,
+                                "Gem Rate (%)": gr_row["Est. Gem (%)"],
+                                "Notes": f"Batch | PSA10 ${gr_row['PSA 10 ($)']:.0f} / PSA9 ${gr_row['PSA 9 ($)']:.0f} | BE {be_note}",
+                            })
+                        st.success(f"Saved {len(go_rows)} positive-EV target(s) to your Watchlist!")
+            with bw2:
+                st.link_button(
+                    "🔎 Verify Winner Gem Rates on GemRate (0 Credits)",
+                    "https://www.gemrate.com/universal-search",
+                    use_container_width=True,
+                )
+
+    # --- Tool 3C: Free eBay High-Bid Auction Liquidity Radar (0 CompSniper Credits) ---
+    with disc_t3:
+        st.caption(
+            "Scans up to **100 live eBay auctions** using your free eBay Browse API keys (**0 CompSniper credits**) and filters to cards "
+            "drawing heavy bidding activity—ideal for spotting hot cards before spending a credit on sold comps."
+        )
+        rd1, rd2, rd3, rd4, rd5 = st.columns([2.2, 1, 1, 1, 1.4])
+        with rd1:
+            radar_kw = st.text_input("Auction Radar Keyword", placeholder="e.g., 2020 Prizm PSA 10 or 2024 Topps Chrome", key="t3_rad_kw")
+        with rd2:
+            radar_min_bids = st.number_input("Min Bids", min_value=1, max_value=50, value=5, step=1, key="t3_rad_bids")
+        with rd3:
+            radar_min_price = st.number_input("Min Bid ($)", min_value=1.0, value=25.0, step=5.0, key="t3_rad_price")
+        with rd4:
+            radar_base_only = st.checkbox("Base Only", value=True, key="t3_rad_base")
+        with rd5:
+            st.write("")
+            st.write("")
+            if st.button("Scan Live High-Bid Auctions (Free)", type="primary", key="btn_t3_radar"):
+                if not EBAY_APP_ID or not EBAY_CERT_ID:
+                    st.error("Add your eBay App ID and Cert ID in the sidebar first.")
+                elif not radar_kw.strip():
+                    st.warning("Enter an Auction Radar Keyword first.")
+                else:
+                    try:
+                        with st.spinner("Scanning live eBay auctions (0 CompSniper credits)..."):
+                            token = get_ebay_oauth_token(EBAY_APP_ID, EBAY_CERT_ID)
+                            q_rad = build_scrape_query(
+                                player="", card_set=radar_kw, card_num="",
+                                mode="Base Only" if radar_base_only else "All Parallels",
+                                specific_parallel="",
+                                exclude_csv=DEFAULT_BASE_EXCLUDES if radar_base_only else "",
+                            )
+                            rad_resp = search_browse_api(token, q_rad, filter_str="buyingOptions:{AUCTION}", sort="endingSoonest", limit=100)
+                            rad_rows = []
+                            for it in rad_resp.get("itemSummaries", []):
+                                title = it.get("title", "")
+                                if radar_base_only and not matches_card_identity(
+                                    title, "Base Only", "", DEFAULT_BASE_EXCLUDES, True,
+                                    player="", card_set=radar_kw, card_num=""
+                                ):
+                                    continue
+                                bids = int(it.get("bidCount", 0) or 0)
+                                bp, bsh, btot = parse_live_total_cost(it, fallback_slab_ship)
+                                if bids < radar_min_bids or bp < radar_min_price:
+                                    continue
+                                hrs_l, t_l, et_s, off_pk = parse_auction_timing(it.get("itemEndDate", ""))
+                                rad_rows.append({
+                                    "Bids": bids,
+                                    "Current + Ship ($)": btot,
+                                    "Current Bid ($)": bp,
+                                    "Time Left": t_l,
+                                    "Off-Peak?": "🌙 Yes" if off_pk else "",
+                                    "Ends (ET)": et_s,
+                                    "Card #": extract_card_num_from_title(title),
+                                    "Title": title,
+                                    "URL": it.get("itemWebUrl", ""),
+                                })
+                            st.session_state["tab3_radar_data"] = {
+                                "query": q_rad,
+                                "scanned": len(rad_resp.get("itemSummaries", [])),
+                                "rows": rad_rows,
+                            }
+                    except Exception as e:
+                        st.error(str(e))
+
+        t3_rad = st.session_state.get("tab3_radar_data")
+        if t3_rad:
+            st.caption(f"Scanned **{t3_rad['scanned']}** live auctions → **{len(t3_rad['rows'])}** active high-bid listing(s) | Query: `{t3_rad['query']}`")
+            if t3_rad["rows"]:
+                df_rad = pd.DataFrame(t3_rad["rows"]).sort_values(by=["Bids", "Current + Ship ($)"], ascending=[False, False])
+                st.dataframe(
+                    df_rad,
+                    column_config={
+                        "Current + Ship ($)": st.column_config.NumberColumn(format="$%.2f"),
+                        "Current Bid ($)": st.column_config.NumberColumn(format="$%.2f"),
+                        "URL": st.column_config.LinkColumn("eBay", display_text="View"),
+                    },
+                    hide_index=True,
+                    use_container_width=True,
+                )
+            else:
+                st.info("No active auctions met your Min Bids and Min Bid ($) filters. Try lowering Min Bids or broadening the keyword.")
+
+    # --- Optional Collapsed Expander: Small / Vintage Set PSA Pop Lookup (120s timeout) ---
+    st.divider()
+    with st.expander("🏛️ Optional: Small / Vintage Set PSA Pop Lookup (/v1/psa/set, 120s Timeout)", expanded=False):
+        st.caption(
+            "Best suited for vintage releases or smaller insert sets. Massive modern parallel sets (Prizm/Select/Chrome) "
+            "contain tens of thousands of PSA specs and can still exceed API timeouts."
+        )
+        vs1, vs2, vs3 = st.columns([2.2, 1, 1.5])
+        with vs1:
+            v_set_kw = st.text_input("PSA Set Keyword", placeholder="e.g., 1986 Fleer Basketball", key="t3_v_kw")
+        with vs2:
+            v_set_yr = st.text_input("Year (Opt)", placeholder="e.g., 1986", key="t3_v_yr")
+        with vs3:
+            st.write("")
+            st.write("")
+            if st.button("Find PSA Sets (1 Credit)", key="btn_t3_v_sets"):
+                if not COMPSNIPER_API_KEY:
+                    st.error("Add COMPSNIPER_API_KEY first.")
+                elif not v_set_kw.strip():
+                    st.warning("Enter a PSA Set Keyword.")
                 else:
                     try:
                         with st.spinner("Searching /v1/psa/sets..."):
-                            res_sets, quota = fetch_psa_sets_cached(COMPSNIPER_API_KEY, set_search_kw, set_search_yr)
+                            rs, quota = fetch_psa_sets_cached(COMPSNIPER_API_KEY, v_set_kw, v_set_yr)
                             st.session_state["last_quota"] = quota
-                            st.session_state["tab3_psa_sets"] = res_sets
+                            st.session_state["tab3_psa_sets"] = rs
                     except Exception as e:
                         st.error(str(e))
 
-        picked_hid = ""
-        picked_set_name = ""
+        v_hid = ""
+        v_nm = ""
         if st.session_state.get("tab3_psa_sets") is not None:
-            set_opts = parse_psa_sets_list(st.session_state["tab3_psa_sets"])
-            if set_opts:
-                opt_map = {lbl: (hid, nm) for hid, lbl, nm in set_opts}
-                chosen_set_lbl = st.selectbox("Select PSA Set:", list(opt_map.keys()), key="t3_set_pick")
-                picked_hid, picked_set_name = opt_map[chosen_set_lbl]
-            else:
-                st.warning("No matching PSA sets found. Try a broader set keyword.")
-                with st.expander("🔧 Raw /v1/psa/sets JSON (Debug)"):
-                    st.json(st.session_state["tab3_psa_sets"])
+            v_opts = parse_psa_sets_list(st.session_state["tab3_psa_sets"])
+            if v_opts:
+                v_map = {lbl: (hid, nm) for hid, lbl, nm in v_opts}
+                v_pick = st.selectbox("Select Set:", list(v_map.keys()), key="t3_v_pick")
+                v_hid, v_nm = v_map[v_pick]
 
-        hid_col1, hid_col2 = st.columns([2, 1.5])
-        with hid_col1:
-            manual_hid = st.text_input(
-                "PSA Set headingId (auto-filled above or paste from psacard.com/pop URL)",
-                value=picked_hid,
-                placeholder="e.g., 186265",
-                key=f"t3_hid_{picked_hid}"
-            ).strip()
-        with hid_col2:
+        vh1, vh2 = st.columns([2, 1.5])
+        with vh1:
+            v_manual_hid = st.text_input("headingId", value=v_hid, key=f"t3_vhid_{v_hid}").strip()
+        with vh2:
             st.write("")
             st.write("")
-            if st.button("2. Scan Entire Set Pop & Gem Rates (1 Credit / 24h)", type="primary", key="btn_t3_load_set"):
+            if st.button("Pull Set Pop (1 Credit, 120s Timeout)", key="btn_t3_v_pull"):
                 if not COMPSNIPER_API_KEY:
                     st.error("Add COMPSNIPER_API_KEY first.")
-                elif not manual_hid:
-                    st.warning("Select a set above or enter a PSA headingId.")
+                elif not v_manual_hid:
+                    st.warning("Enter or select a headingId first.")
                 else:
                     try:
-                        with st.spinner("Fetching /v1/psa/set (large sets take ~10–20s; cached 24h)..."):
-                            raw_set_json, quota = fetch_psa_set_cached(COMPSNIPER_API_KEY, manual_hid)
+                        with st.spinner("Fetching /v1/psa/set (up to 120s)..."):
+                            rj, quota = fetch_psa_set_cached(COMPSNIPER_API_KEY, v_manual_hid)
                             st.session_state["last_quota"] = quota
-                            st.session_state["tab3_psa_set_raw"] = {
-                                "heading_id": manual_hid,
-                                "set_name_hint": picked_set_name or set_search_kw.strip(),
-                                "raw": raw_set_json,
-                            }
-                            st.session_state["tab3_batch_scores"] = None
+                            st.session_state["tab3_psa_set_raw"] = {"heading_id": v_manual_hid, "set_name_hint": v_nm or v_set_kw, "raw": rj}
                     except Exception as e:
                         st.error(str(e))
 
-        t3_set = st.session_state.get("tab3_psa_set_raw")
-        if t3_set:
-            f1, f2, f3, f4 = st.columns([1, 1, 1, 1.5])
-            with f1:
-                min_pop_f = st.number_input("Min Total Graded Pop", min_value=10, max_value=50000, value=250, step=50, key="t3_min_pop")
-            with f2:
-                min_gem_f = st.slider("Min Gem Rate (%)", min_value=10, max_value=90, value=45, step=5, key="t3_min_gem")
-            with f3:
-                base_only_f = st.checkbox("Base Cards Only", value=True, key="t3_base_only")
-            with f4:
-                player_sub_f = st.text_input("Filter Player (Opt)", placeholder="e.g., Burrow", key="t3_pfilt").strip()
-
-            df_set_filtered, resolved_set_name, total_set_cards = parse_psa_set_cards(
-                t3_set["raw"],
-                set_name_hint=t3_set["set_name_hint"],
-                base_only=base_only_f,
-                min_pop=min_pop_f,
-                min_gem_pct=float(min_gem_f),
-                player_filter=player_sub_f,
-            )
-
-            st.caption(
-                f"Set: **{resolved_set_name or t3_set['heading_id']}** | "
-                f"**{len(df_set_filtered)}** candidate(s) passed filters out of **{total_set_cards}** total checklist entries."
-            )
-
-            if not df_set_filtered.empty:
-                st.dataframe(
-                    df_set_filtered.head(100),
-                    column_config={
-                        "Total Pop": st.column_config.NumberColumn(format="%d"),
-                        "PSA 10 Pop": st.column_config.NumberColumn(format="%d"),
-                        "PSA 9 Pop": st.column_config.NumberColumn(format="%d"),
-                        "Gem Rate (%)": st.column_config.NumberColumn(format="%.1f%%"),
-                    },
-                    hide_index=True,
-                    use_container_width=True,
-                )
-
-                # Action Row: Send 1 card to Tab 1 OR Batch-Price Top N
-                act1, act2 = st.columns([2, 2])
-                with act1:
-                    cand_opts = [
-                        f"#{r['Card #']} {r['Card / Player']} (Pop {r['Total Pop']:,} | Gem {r['Gem Rate (%)']:.1f}%)"
-                        for _, r in df_set_filtered.head(40).iterrows()
-                    ]
-                    picked_cand_idx = st.selectbox(
-                        "Pick a Discovery Candidate to Evaluate:",
-                        range(len(cand_opts)),
-                        format_func=lambda i: cand_opts[i],
-                        key="t3_cand_pick"
-                    )
-                    if st.button("↗️ Send Candidate to Top Bar (Then Run Tab 1)", key="btn_t3_send"):
-                        row_sel = df_set_filtered.iloc[picked_cand_idx]
-                        queue_top_card(
-                            player=row_sel["Card / Player"],
-                            card_set=resolved_set_name,
-                            card_num=row_sel["Card #"],
-                            p_mode="Base Only" if base_only_f else "All Parallels",
-                        )
-                        st.rerun()
-
-                with act2:
-                    batch_n = st.number_input("Batch-Price Top N Candidates (1 Credit Each)", min_value=1, max_value=10, value=5, step=1, key="t3_batch_n")
-                    batch_tier_name = st.selectbox("PSA Tier for Batch Scoring", ["Bulk", "Value", "Standard"], index=0, key="t3_batch_tier")
-                    if st.button(f"⚡ Batch-Score Spread & EV on Top {int(batch_n)} ({int(batch_n)} Credits)", key="btn_t3_batch"):
-                        if not COMPSNIPER_API_KEY:
-                            st.error("Add COMPSNIPER_API_KEY first.")
-                        else:
-                            tier_b = PSA_TIER_MAP[batch_tier_name]
-                            scored = []
-                            prog = st.progress(0.0, text="Scoring candidates...")
-                            top_slice = df_set_filtered.head(int(batch_n))
-                            for step_i, (_, crow) in enumerate(top_slice.iterrows()):
-                                p_nm = str(crow["Card / Player"]).strip()
-                                c_nm = str(crow["Card #"]).strip()
-                                q_b = build_scrape_query(
-                                    p_nm, resolved_set_name, c_nm,
-                                    "Base Only" if base_only_f else "All Parallels",
-                                    "", DEFAULT_BASE_EXCLUDES if base_only_f else ""
-                                )
-                                try:
-                                    r_json, quota = fetch_scrape_240_cached(COMPSNIPER_API_KEY, q_b, relevance_flag="false")
-                                    st.session_state["last_quota"] = quota
-                                    b_map, _, _, p10_vel = parse_scrape_buckets(
-                                        r_json, fallback_raw_ship, fallback_slab_ship,
-                                        "Base Only" if base_only_f else "All Parallels",
-                                        "", DEFAULT_BASE_EXCLUDES if base_only_f else "",
-                                        base_only_f, p_nm, resolved_set_name, c_nm
-                                    )
-                                    def _mean_col(b_rows, col):
-                                        kept_r = [x[col] for x in b_rows if x.get("Include", True)]
-                                        return round(sum(kept_r) / len(kept_r), 2) if kept_r else 0.0
-
-                                    raw_c = _mean_col(b_map["RAW"], "Total ($)")
-                                    p10_c = _mean_col(b_map["PSA 10"], "Sold Price ($)")
-                                    p9_c = _mean_col(b_map["PSA 9"], "Sold Price ($)")
-
-                                    r_ship_c, _ = calc_psa_return_ship_per_card(15 if batch_tier_name == "Bulk" else 5, p10_c)
-                                    grade_allin = round(tier_b["price"] + r_ship_c + 1.50, 2)
-                                    ev_d = calc_grading_economics(
-                                        raw_c, grade_allin, float(crow["Gem Rate (%)"]), p10_c, p9_c, FEE_CFG, target_margin_pct
-                                    )
-                                    gem_cushion = round(float(crow["Gem Rate (%)"]) - ev_d["be_gem"], 1) if ev_d["be_gem"] is not None else -99.0
-                                    verdict = (
-                                        "✅ GO" if (ev_d["ev_profit"] > 0 and ev_d["ev_margin"] >= target_margin_pct and p10_c > 0)
-                                        else ("🟡 BORDERLINE" if (ev_d["ev_profit"] > 0 and p10_c > 0) else "🛑 PASS")
-                                    )
-                                    scored.append({
-                                        "Verdict": verdict,
-                                        "Player": p_nm,
-                                        "Set": resolved_set_name,
-                                        "Card #": c_nm,
-                                        "Gem Rate (%)": float(crow["Gem Rate (%)"]),
-                                        "BE Gem (%)": ev_d["be_gem"],
-                                        "Gem Cushion": gem_cushion if gem_cushion > -90 else None,
-                                        "Raw Avg ($)": raw_c,
-                                        "PSA 10 ($)": p10_c,
-                                        "PSA 9 ($)": p9_c,
-                                        "EV Profit ($)": ev_d["ev_profit"],
-                                        "EV Margin (%)": ev_d["ev_margin"],
-                                        "Max Raw Buy ($)": ev_d["max_raw_buy"],
-                                        "PSA10 30d Sales": p10_vel,
-                                    })
-                                except Exception as e:
-                                    scored.append({
-                                        "Verdict": f"Err: {str(e)[:40]}",
-                                        "Player": p_nm, "Set": resolved_set_name, "Card #": c_nm,
-                                        "Gem Rate (%)": float(crow["Gem Rate (%)"]),
-                                        "BE Gem (%)": None, "Gem Cushion": None,
-                                        "Raw Avg ($)": 0.0, "PSA 10 ($)": 0.0, "PSA 9 ($)": 0.0,
-                                        "EV Profit ($)": 0.0, "EV Margin (%)": 0.0, "Max Raw Buy ($)": 0.0, "PSA10 30d Sales": 0,
-                                    })
-                                prog.progress((step_i + 1) / len(top_slice), text=f"Scored {step_i + 1}/{len(top_slice)}: {p_nm}")
-                            prog.empty()
-                            st.session_state["tab3_batch_scores"] = scored
-
-                if st.session_state.get("tab3_batch_scores"):
-                    st.markdown("#### 🎯 Batch-Scored Grading Targets")
-                    df_bs = pd.DataFrame(st.session_state["tab3_batch_scores"]).sort_values(by="EV Profit ($)", ascending=False)
-                    st.dataframe(
-                        df_bs,
-                        column_config={
-                            "Gem Rate (%)": st.column_config.NumberColumn(format="%.1f%%"),
-                            "BE Gem (%)": st.column_config.NumberColumn(format="%.1f%%"),
-                            "Gem Cushion": st.column_config.NumberColumn(format="%+.1f%%"),
-                            "Raw Avg ($)": st.column_config.NumberColumn(format="$%.2f"),
-                            "PSA 10 ($)": st.column_config.NumberColumn(format="$%.2f"),
-                            "PSA 9 ($)": st.column_config.NumberColumn(format="$%.2f"),
-                            "EV Profit ($)": st.column_config.NumberColumn(format="$%.2f"),
-                            "EV Margin (%)": st.column_config.NumberColumn(format="%.1f%%"),
-                            "Max Raw Buy ($)": st.column_config.NumberColumn(format="$%.2f"),
-                        },
-                        hide_index=True,
-                        use_container_width=True,
-                    )
-                    go_rows = df_bs[df_bs["EV Profit ($)"] > 0]
-                    if not go_rows.empty:
-                        if st.button(f"➕ Add All {len(go_rows)} Positive-EV Targets to Watchlist", key="btn_t3_add_go"):
-                            for _, gr_row in go_rows.iterrows():
-                                add_to_watchlist({
-                                    "Active": True,
-                                    "Strategy": "Buy Raw -> PSA",
-                                    "Player": gr_row["Player"],
-                                    "Set": gr_row["Set"],
-                                    "Card #": gr_row["Card #"],
-                                    "Parallel Mode": "Base Only" if base_only_f else "All Parallels",
-                                    "Specific Parallel": "",
-                                    "Hunt Condition": "Raw (Ungraded)",
-                                    "Hunt Grade": "",
-                                    "Est. Exit ($)": gr_row["PSA 10 ($)"],
-                                    "Max Buy ($)": gr_row["Max Raw Buy ($)"],
-                                    "Min Profit %": target_margin_pct,
-                                    "Gem Rate (%)": gr_row["Gem Rate (%)"],
-                                    "Notes": f"Discovery | PSA10 ${gr_row['PSA 10 ($)']:.0f} / PSA9 ${gr_row['PSA 9 ($)']:.0f}",
-                                })
-                            st.success(f"Saved {len(go_rows)} positive-EV target(s) to your Watchlist!")
-            else:
-                st.info("No cards matched your current Pop & Gem Rate thresholds. Lower Min Total Pop or Min Gem Rate, or inspect raw JSON below.")
-                with st.expander("🔧 Raw /v1/psa/set Sample JSON (Debug)"):
-                    raw_p = t3_set["raw"].get("data", t3_set["raw"]) if isinstance(t3_set["raw"], dict) else {}
-                    c_list = raw_p.get("cards") or raw_p.get("items") or [] if isinstance(raw_p, dict) else []
-                    st.json(c_list[:3] if isinstance(c_list, list) and c_list else t3_set["raw"])
-
-    # --- Sub-Tab 3B: Sport-Wide Liquidity Leaderboard ---
-    with disc_sub2:
-        lq1, lq2, lq3, lq4 = st.columns([1.5, 1, 1, 1.5])
-        with lq1:
-            liq_sport = st.selectbox("Sport Category", ["football", "baseball", "basketball", "hockey", "soccer"], index=0, key="t3_sport")
-        with lq2:
-            liq_grader = st.selectbox("Grader Filter", ["PSA", "BGS", "SGC", "All"], index=0, key="t3_lgr")
-        with lq3:
-            liq_grade = st.text_input("Grade Filter (Opt)", value="10", key="t3_lgd")
-        with lq4:
-            st.write("")
-            st.write("")
-            if st.button("Pull Sport Liquidity Feed (1 Credit)", type="primary", key="btn_t3_liq"):
-                if not COMPSNIPER_API_KEY:
-                    st.error("Add COMPSNIPER_API_KEY first.")
-                else:
-                    try:
-                        with st.spinner("Fetching 250 recent sales from /v1/alt/recent-sales..."):
-                            rec_json, quota = fetch_alt_recent_sales_cached(
-                                COMPSNIPER_API_KEY, category=liq_sport, count=250, grader=liq_grader, grade=liq_grade
-                            )
-                            st.session_state["last_quota"] = quota
-                            st.session_state["tab3_alt_recent"] = rec_json
-                    except Exception as e:
-                        st.error(str(e))
-
-        if st.session_state.get("tab3_alt_recent") is not None:
-            df_liq, df_liq_raw = parse_alt_recent_sales(st.session_state["tab3_alt_recent"])
-            if not df_liq.empty:
-                st.caption(f"Grouped **{len(df_liq_raw)}** recent **{liq_sport.title()}** sales into **{len(df_liq)}** unique cards (sorted by highest sales velocity).")
-                st.dataframe(
-                    df_liq.head(50),
-                    column_config={
-                        "Median ($)": st.column_config.NumberColumn(format="$%.2f"),
-                        "Low ($)": st.column_config.NumberColumn(format="$%.2f"),
-                        "High ($)": st.column_config.NumberColumn(format="$%.2f"),
-                    },
-                    hide_index=True,
-                    use_container_width=True,
-                )
-            else:
-                st.warning("No grouped recent sales parsed from /v1/alt/recent-sales. Inspect debug JSON below.")
-            with st.expander("🔧 Raw /v1/alt/recent-sales JSON (Debug)"):
-                st.json(st.session_state["tab3_alt_recent"])
+        if st.session_state.get("tab3_psa_set_raw"):
+            vs_obj = st.session_state["tab3_psa_set_raw"]
+            df_vs, vs_title, vs_tot = parse_psa_set_cards(vs_obj["raw"], set_name_hint=vs_obj["set_name_hint"], base_only=True, min_pop=100, min_gem_pct=30.0)
+            st.caption(f"Set: **{vs_title}** ({len(df_vs)} cards >= 100 pop & >= 30% gem rate out of {vs_tot} total).")
+            if not df_vs.empty:
+                st.dataframe(df_vs.head(50), hide_index=True, use_container_width=True)
 
 
 # =====================================================================
@@ -2437,7 +2756,6 @@ with tab4:
         "(**0 CompSniper credits**), enforcing your **≥ 10% net profit** floor after all eBay Store, Promoted, shipping/handling, and buyer-tax fee-basis costs."
     )
 
-    # --- Interactive Watchlist Editor ---
     with st.expander(f"📋 Manage Watchlist ({len(st.session_state.get('watchlist') or [])} Cards) — Edit, Add, or Delete Rows", expanded=True):
         wl_b1, wl_b2 = st.columns([1.6, 3])
         with wl_b1:
@@ -2485,17 +2803,17 @@ with tab4:
             hide_index=True,
             use_container_width=True,
         )
-        # Sync editor edits back into session_state
         st.session_state["watchlist"] = normalize_watchlist_df(edited_wl).to_dict(orient="records")
 
-    # --- Hunter Controls ---
     st.subheader("⚙️ Live Deal Hunter Rules")
     hc1, hc2, hc3, hc4 = st.columns(4)
     with hc1:
         hunt_min_profit_pct = st.slider("Min Net Profit Floor (%)", min_value=5, max_value=35, value=10, step=1, key="t4_min_prof")
     with hc2:
-        hunt_profit_basis = st.radio("10% Floor Basis", ["Net Margin", "ROI"], horizontal=True, key="t4_basis",
-                                     help="Net Margin = Profit / Exit Price. ROI = Profit / Buy Cost.")
+        hunt_profit_basis = st.radio(
+            "10% Floor Basis", ["Net Margin", "ROI"], horizontal=True, key="t4_basis",
+            help="Net Margin = Profit / Exit Price. ROI = Profit / Buy Cost."
+        )
     with hc3:
         recalc_flip_max = st.checkbox(
             "Auto-calc Flip Max Buy from Exit & Live Fees",
@@ -2551,7 +2869,6 @@ with tab4:
                     is_raw_hunt = (w_cond == "Raw (Ungraded)")
                     fb_ship = fallback_raw_ship if is_raw_hunt else fallback_slab_ship
 
-                    # Determine effective Max Buy ($)
                     if w_strat == "Buy Raw -> PSA" or not recalc_flip_max or w_exit <= 0:
                         eff_max_buy = w_saved_max
                     else:
@@ -2560,21 +2877,23 @@ with tab4:
                             profit_basis=hunt_profit_basis, is_raw_item=is_raw_hunt
                         )
 
-                    card_label = " ".join(p for p in [w_set, w_player, f"#{w_num}" if w_num else "", w_spec, w_grade if not is_raw_hunt else "Raw"] if p)
+                    num_lbl = f"#{w_num}" if w_num else ""
+                    grade_lbl_card = "Raw" if is_raw_hunt else w_grade
+                    card_label = " ".join(p for p in [w_set, w_player, num_lbl, w_spec, grade_lbl_card] if p)
+                    w_excl = DEFAULT_BASE_EXCLUDES if w_pmode == "Base Only" else (
+                        "auto, autograph, printing plate" if w_pmode == "Specific Parallel" else ""
+                    )
                     q_live = build_scrape_query(
-                        w_player, w_set, w_num, w_pmode, w_spec,
-                        DEFAULT_BASE_EXCLUDES if w_pmode == "Base Only" else "auto, autograph, printing plate",
+                        w_player, w_set, w_num, w_pmode, w_spec, w_excl,
                         force_grade="RAW_ONLY" if is_raw_hunt else w_grade
                     )
 
                     try:
-                        # 1. Fixed Price (BIN / Best Offer)
                         bin_resp = search_browse_api(token, q_live, filter_str="buyingOptions:{FIXED_PRICE}", sort="newlyListed", limit=60)
                         for it in bin_resp.get("itemSummaries", []):
                             title = it.get("title", "")
                             if not matches_card_identity(
-                                title, w_pmode, w_spec,
-                                DEFAULT_BASE_EXCLUDES if w_pmode == "Base Only" else "auto, autograph, printing plate",
+                                title, w_pmode, w_spec, w_excl,
                                 w_pmode in ("Base Only", "Specific Parallel"),
                                 player=w_player, card_set=w_set, card_num=w_num
                             ):
@@ -2607,11 +2926,7 @@ with tab4:
                                 est_prof, est_marg, _ = calc_flip_metrics(ask_tot, w_exit, FEE_CFG, is_raw_item=is_raw_hunt)
                                 est_pct = round((est_prof / ask_tot) * 100.0, 1) if (hunt_profit_basis == "ROI" and est_prof is not None and ask_tot > 0) else est_marg
 
-                            flags = []
-                            if is_instant:
-                                flags.append("🟢 INSTANT BUY")
-                            else:
-                                flags.append("🟡 SEND OFFER")
+                            flags = ["🟢 INSTANT BUY"] if is_instant else ["🟡 SEND OFFER"]
                             if is_stale:
                                 flags.append(f"📉 Stale ({age_d}d)")
                             if is_casual:
@@ -2635,7 +2950,6 @@ with tab4:
                                 "URL": it.get("itemWebUrl", ""),
                             })
 
-                        # 2. Auctions Ending Within Window
                         auc_resp = search_browse_api(
                             token, q_live,
                             filter_str=f"buyingOptions:{{AUCTION}},itemEndDate:[..{end_window}]",
@@ -2644,8 +2958,7 @@ with tab4:
                         for it in auc_resp.get("itemSummaries", []):
                             title = it.get("title", "")
                             if not matches_card_identity(
-                                title, w_pmode, w_spec,
-                                DEFAULT_BASE_EXCLUDES if w_pmode == "Base Only" else "auto, autograph, printing plate",
+                                title, w_pmode, w_spec, w_excl,
                                 w_pmode in ("Base Only", "Specific Parallel"),
                                 player=w_player, card_set=w_set, card_num=w_num
                             ):
