@@ -274,11 +274,11 @@ def calc_grading_economics(raw_buy, all_in_grade_cost, gem_rate_pct, psa10_exit,
     if net9 >= total_cost:
         be_gem = 0.0
     elif net10 <= total_cost or net10 <= net9:
-        be_gem = None  # Impossible even at 100% gem rate
+        be_gem = None
     else:
         be_gem = round(((total_cost - net9) / (net10 - net9)) * 100.0, 1)
 
-    # Target-margin gem rate: (g*net10 + (1-g)*net9 - total_cost) / (g*psa10 + (1-g)*psa9) = m
+    # Target-margin gem rate
     m = target_margin_pct / 100.0
     denom = (net10 - m * psa10_exit) - (net9 - m * psa9_exit)
     numer = total_cost - (net9 - m * psa9_exit)
@@ -329,13 +329,12 @@ def build_scrape_query(player, card_set, card_num, mode, specific_parallel, excl
         parts.append(card_num.strip().lstrip("#").strip())
     if mode == "Specific Parallel" and specific_parallel.strip():
         parts.append(specific_parallel.strip())
-    if force_grade:
+    if force_grade and force_grade != "RAW_ONLY":
         parts.append(force_grade.strip())
 
     query = " ".join(parts)
     neg_tokens = []
     if force_grade == "RAW_ONLY":
-        query = " ".join(parts[:-1])
         neg_tokens.extend([f"-{g}" for g in ["PSA", "BGS", "SGC", "CGC", "graded", "slab"]])
 
     if mode in ("Base Only", "Specific Parallel"):
@@ -377,7 +376,6 @@ def matches_card_identity(title, mode, specific_parallel, exclude_csv, exclude_n
     """Enforces card number, parallel rules, and excludes multi-card lots."""
     if not title:
         return False
-    # Exclude multi-card lots
     if re.search(r"\b(lot\s+of\s+\d+|card\s+lot|\d+\s+card\s+lot|x\s*[2-9]|[2-9]\s*x\s+lot)\b", title, re.IGNORECASE):
         return False
 
@@ -403,7 +401,6 @@ def classify_condition_bucket(title):
     """Classifies a listing title cleanly into 'PSA 10', 'PSA 9', 'RAW', or 'OTHER'."""
     if not title:
         return "OTHER"
-    # Catch raw hype titles like "PSA 10?" or "PSA Ready" before graded matching
     is_raw_hype = any(re.search(pat, title, re.IGNORECASE) for pat in RAW_HYPE_PATTERNS)
 
     if not is_raw_hype:
@@ -412,7 +409,6 @@ def classify_condition_bucket(title):
         if re.search(r"\bpsa\s*9\b(?!\.\d)", title, re.IGNORECASE) and not re.search(r"\bpsa\s*10\b", title, re.IGNORECASE):
             return "PSA 9"
 
-    # For Raw bucket, require zero grader keywords so slabs never sneak into raw comps
     if not any(re.search(rf"\b{re.escape(g)}\b", title, re.IGNORECASE) for g in RAW_GRADING_EXCLUDES):
         return "RAW"
     return "OTHER"
@@ -654,7 +650,6 @@ def detect_222_channel(df_2y, similarity_tol=0.18, min_days_apart=28):
     dates = buckets["Date"].tolist()
     n = len(prices)
 
-    # Identify local peaks & valleys across bi-weekly medians
     peaks = []
     valleys = []
     for i in range(n):
@@ -665,21 +660,18 @@ def detect_222_channel(df_2y, similarity_tol=0.18, min_days_apart=28):
         if prices[i] <= left_p and prices[i] <= right_p and (i == 0 or i == n - 1 or prices[i] < left_p or prices[i] < right_p):
             valleys.append((prices[i], dates[i]))
 
-    # Keep distinct peaks separated by min_days_apart (highest first)
     peaks.sort(key=lambda x: x[0], reverse=True)
     distinct_peaks = []
     for p_val, p_dt in peaks:
         if all(abs((p_dt - d_dt).days) >= min_days_apart for _, d_dt in distinct_peaks):
             distinct_peaks.append((p_val, p_dt))
 
-    # Keep distinct valleys separated by min_days_apart (lowest first)
     valleys.sort(key=lambda x: x[0])
     distinct_valleys = []
     for v_val, v_dt in valleys:
         if all(abs((v_dt - d_dt).days) >= min_days_apart for _, d_dt in distinct_valleys):
             distinct_valleys.append((v_val, v_dt))
 
-    # Pair 2 similar highs
     ceiling_pair = None
     for i in range(min(len(distinct_peaks), 8)):
         for j in range(i + 1, min(len(distinct_peaks), 8)):
@@ -691,7 +683,6 @@ def detect_222_channel(df_2y, similarity_tol=0.18, min_days_apart=28):
         if ceiling_pair:
             break
 
-    # Pair 2 similar lows
     floor_pair = None
     for i in range(min(len(distinct_valleys), 8)):
         for j in range(i + 1, min(len(distinct_valleys), 8)):
@@ -800,7 +791,6 @@ def compute_seasonality_and_momentum(df_all):
         )
         best_fwd_month = f"{calendar.month_abbr[best_m_num]} (${med_by_month[best_m_num]:.2f}, n={cnt_by_month[best_m_num]})"
 
-    # 90-day momentum: last 30 days vs prior 60 days (days 31–90)
     cut_30 = pd.Timestamp(today - timedelta(days=30))
     cut_90 = pd.Timestamp(today - timedelta(days=90))
     recent_30 = tmp[tmp["DateDT"] >= cut_30]["Price ($)"]
@@ -891,7 +881,6 @@ else:
     exclude_keywords = ""
     exclude_numbered = False
 
-# Zero-credit direct eBay search link
 if player_name.strip() and set_name.strip():
     quick_ebay_q = " ".join(p for p in [set_name.strip(), player_name.strip(), card_number.strip().lstrip("#"), specific_parallel.strip()] if p)
     st.caption(
@@ -959,7 +948,6 @@ with tab1:
     if t1:
         st.caption(f"Scanned **{t1['raw_scanned']}** recent eBay sales | Query: `{t1['query']}`")
 
-        # Interactive comp review inside 3 compact sub-tabs
         b_raw, b_10, b_9 = st.tabs([
             f"Raw Comps ({len(t1['buckets']['RAW'])})",
             f"PSA 10 Comps ({len(t1['buckets']['PSA 10'])})",
@@ -1057,11 +1045,13 @@ with tab1:
 
             gem_obj = st.session_state.get("tab1_gem_data")
             if gem_obj:
+                gem_str = f"{gem_obj['gem_rate']:.1f}%" if gem_obj["gem_rate"] is not None else "N/A"
+                pop10_str = f"{gem_obj['pop_10']:,}" if gem_obj["pop_10"] is not None else "N/A"
+                tot_str = f"{gem_obj['total_pop']:,}" if gem_obj["total_pop"] is not None else "N/A"
                 st.info(
                     f"**Matched PSA Card:** {gem_obj['description'] or 'Unknown'} | "
-                    f"**Gem Rate:** {f'{gem_obj[\"gem_rate\"]:.1f}%' if gem_obj['gem_rate'] is not None else 'N/A'} | "
-                    f"**PSA 10 Pop:** {f'{gem_obj[\"pop_10\"]:,}' if gem_obj['pop_10'] is not None else 'N/A'} / "
-                    f"**Total:** {f'{gem_obj[\"total_pop\"]:,}' if gem_obj['total_pop'] is not None else 'N/A'}"
+                    f"**Gem Rate:** {gem_str} | "
+                    f"**PSA 10 Pop:** {pop10_str} / **Total:** {tot_str}"
                 )
 
         # --- Grading Decision Inputs ---
@@ -1125,7 +1115,6 @@ with tab1:
             est_back_min = add_business_days(today_dt, tier["min_days"] + 8)
             est_back_max = add_business_days(today_dt, tier["max_days"] + 8)
 
-            # Tier Rule Warnings
             warnings_list = []
             if psa10_exit > tier["max_insured"]:
                 warnings_list.append(f"⚠️ **Upcharge Risk:** Est. PSA 10 (${psa10_exit:.2f}) exceeds {tier['name']}'s ${tier['max_insured']:,} max insured value.")
@@ -1134,43 +1123,52 @@ with tab1:
             for w_msg in warnings_list:
                 st.warning(w_msg)
 
+            be_gem_str = f"{econ['be_gem']:.1f}%" if econ["be_gem"] is not None else ">100% (impossible)"
+            target_gem_note = (
+                f" (Need {econ['target_gem']:.1f}% gem rate to hit {target_margin_pct}% margin)"
+                if econ["target_gem"] is not None
+                else ""
+            )
+
             # Clear GO / BORDERLINE / PASS Verdict
             if econ["profit_if_10"] <= 0 or econ["ev_profit"] <= 0:
+                reason_tail = (
+                    "Even a PSA 10 loses money after fees."
+                    if econ["profit_if_10"] <= 0
+                    else f"Break-even requires a {be_gem_str} gem rate."
+                )
                 st.error(
                     f"🛑 **PASS — Do Not Grade at {tier['name']}** | "
                     f"All-in cost **${econ['total_cost']:.2f}** vs. EV Profit **${econ['ev_profit']:+.2f}** ({econ['ev_margin']:+.1f}% margin). "
-                    f"{'Even a PSA 10 loses money after fees.' if econ['profit_if_10'] <= 0 else f'Break-even requires a {econ[\"be_gem\"]:.1f}% gem rate.'}"
+                    f"{reason_tail}"
                 )
             elif econ["ev_margin"] >= target_margin_pct:
                 st.success(
                     f"✅ **GO — Worth Grading at {tier['name']}** | "
                     f"Est. EV Profit **${econ['ev_profit']:+.2f}** (**{econ['ev_margin']:.1f}%** margin, beats your {target_margin_pct}% target) | "
-                    f"Break-Even Gem Rate: **{econ['be_gem']:.1f}%** | Est. Back: **{est_back_min.strftime('%b %d')}–{est_back_max.strftime('%b %d, %Y')}**"
+                    f"Break-Even Gem Rate: **{be_gem_str}** | Est. Back: **{est_back_min.strftime('%b %d')}–{est_back_max.strftime('%b %d, %Y')}**"
                 )
             else:
                 st.warning(
                     f"🟡 **BORDERLINE — Positive EV but Below {target_margin_pct}% Target** | "
                     f"Est. EV Profit **${econ['ev_profit']:+.2f}** ({econ['ev_margin']:.1f}% margin) | "
-                    f"Break-Even Gem Rate: **{econ['be_gem']:.1f}%** "
-                    f"{f'(Need {econ[\"target_gem\"]:.1f}% gem rate to hit {target_margin_pct}% margin)' if econ['target_gem'] is not None else ''}. "
+                    f"Break-Even Gem Rate: **{be_gem_str}**{target_gem_note}. "
                     f"Only proceed on an ultra-clean raw copy or buy raw lower."
                 )
 
-            # Key Metric Breakdown Row
             k1, k2, k3, k4, k5 = st.columns(5)
             k1.metric("All-In Cost", f"${econ['total_cost']:.2f}", f"Raw ${raw_buy_cost:.2f} + Grade ${all_in_grade:.2f}")
             k2.metric("If PSA 10 (Net)", f"${econ['profit_if_10']:+.2f}", f"Net proceeds ${econ['net10']:.2f}")
             k3.metric("If PSA 9 (Net)", f"${econ['profit_if_9']:+.2f}", f"Net proceeds ${econ['net9']:.2f}")
             k4.metric("Expected Value (EV)", f"${econ['ev_profit']:+.2f}", f"{econ['ev_margin']:+.1f}% margin @ {est_gem_rate:.0f}% gem")
-            k5.metric("Break-Even Gem Rate", f"{econ['be_gem']:.1f}%" if econ["be_gem"] is not None else "Impossible (>100%)",
-                      "Lower = safer cushion")
+            k5.metric("Break-Even Gem Rate", be_gem_str, "Lower = safer cushion")
 
+            fee_tier_lbl = "12.35% Store" if is_ebay_store else "13.25% Standard"
             st.caption(
                 f"Simplified 2-outcome PSA 10 / PSA 9 model (a PSA 8 or lower reduces real EV). "
-                f"eBay fees applied: {'12.35% Store' if is_ebay_store else '13.25% Standard'} FVF + order fee + {promoted_pct:.1f}% Promoted Listings."
+                f"eBay fees applied: {fee_tier_lbl} FVF + order fee + {promoted_pct:.1f}% Promoted Listings."
             )
 
-            # Compact Comparison Table Across All Standard PSA Tiers
             with st.expander("📊 Compare All PSA Service Levels Side-by-Side"):
                 comp_rows = []
                 for t in PSA_SERVICE_LEVELS[:7]:
@@ -1236,7 +1234,6 @@ with tab2:
     with a3:
         alt_grade = st.text_input("Grade", value="" if alt_grader == "raw" else "10", key="t2_grade")
 
-    # Optional exact Alt assetId finder if keyword ever matches a parallel
     chosen_asset_id = ""
     with st.expander("🔍 Optional: Verify Exact Alt Card / Parallel First (+1 Credit)", expanded=False):
         if st.button("Search Alt Card Catalog (1 Credit)", key="btn_alt_search"):
@@ -1307,7 +1304,6 @@ with tab2:
         if df_all.empty:
             st.warning("No dated sales returned. Try shortening the Alt Keyword (e.g., drop '#' or extra words) or use the optional Alt Card Catalog search above.")
         else:
-            # Restrict price channel strictly to the last 2 years (skips COVID spikes)
             cutoff_2y = date.today() - timedelta(days=730)
             df_2y = df_all[df_all["Date"] >= cutoff_2y].copy()
             if df_2y.empty:
@@ -1316,9 +1312,9 @@ with tab2:
 
             chan = detect_222_channel(df_2y)
 
-            # Determine current market price reference (last 5 sales median or Alt Value)
             recent_5_med = round(float(df_2y.tail(min(5, len(df_2y)))["Price ($)"].median()), 2)
             default_cur_price = round(float(av_meta["value"]), 2) if (av_meta.get("value") and av_meta["value"] > 0) else recent_5_med
+            alt_val_help = f" | Alt Value: ${av_meta['value']:.2f}" if av_meta.get("value") else ""
 
             # --- Section 1: 2-2-2 Price Channel Controls & Chart ---
             st.subheader("📏 2-Year Price Channel (2-2-2 Rule)")
@@ -1329,7 +1325,7 @@ with tab2:
                 cur_price = st.number_input(
                     "Current Market / Buy Price ($)", value=float(default_cur_price), min_value=0.0, step=5.0,
                     key=f"t2_cur_{t2['run_id']}_{default_cur_price}",
-                    help=f"Recent 5-sale median: ${recent_5_med:.2f}" + (f" | Alt Value: ${av_meta['value']:.2f}" if av_meta.get("value") else "")
+                    help=f"Recent 5-sale median: ${recent_5_med:.2f}{alt_val_help}"
                 )
             with ov2:
                 floor_val = st.number_input(
@@ -1342,14 +1338,12 @@ with tab2:
                     key=f"t2_ceil_{t2['run_id']}_{chan['ceiling']}"
                 )
 
-            # Plot 2-year bi-weekly median price alongside Floor & Ceiling lines
             chart_df = chan["buckets"][["Date", "MedianPrice"]].copy().rename(columns={"MedianPrice": "Bi-Weekly Median ($)"})
             chart_df["Channel Floor ($)"] = floor_val
             chart_df["Channel Ceiling ($)"] = ceiling_val
             chart_df = chart_df.set_index("Date")
             st.line_chart(chart_df)
 
-            # Flipping Economics inside the Channel
             ch_span = max(0.01, ceiling_val - floor_val)
             ch_pos_pct = round(((cur_price - floor_val) / ch_span) * 100.0, 1)
 
@@ -1365,8 +1359,8 @@ with tab2:
             cm3.metric("Floor → Ceiling Profit", f"${prof_flr:+.2f}" if prof_flr is not None else "N/A",
                        f"{marg_flr:+.1f}% max margin" if marg_flr is not None else None)
             cm4.metric(f"Max Buy ({target_margin_pct}% Margin)", f"${max_buy_for_ceil:.2f}", "Targeting Ceiling exit")
-            cm5.metric("2-Year Sales Analyzed", f"{len(df_2y)}",
-                       f"Alt Value: ${av_meta['value']:.2f}" if av_meta.get("value") else f"Last 5 med: ${recent_5_med:.2f}")
+            cm5_sub = f"Alt Value: ${av_meta['value']:.2f}" if av_meta.get("value") else f"Last 5 med: ${recent_5_med:.2f}"
+            cm5.metric("2-Year Sales Analyzed", f"{len(df_2y)}", cm5_sub)
 
             # --- Section 2: 3–6 Month Directional Trend & Flip Candidate Signal ---
             st.divider()
@@ -1383,14 +1377,12 @@ with tab2:
             sc_pct = fwd_info["seasonal_change_pct"] if fwd_info else None
             fwd_window_str = "–".join([fwd_info["forward_labels"][0], fwd_info["forward_labels"][-1]]) if fwd_info else "3–6 Mo"
 
-            # Composite Flip Candidate Verdict
             reasons = []
             score = 0
             if marg_now is not None and marg_now >= target_margin_pct:
                 score += 2
                 reasons.append(f"Current price leaves **{marg_now:.1f}%** net margin to Ceiling (beats {target_margin_pct}% target).")
             elif marg_flr is not None and marg_flr >= target_margin_pct:
-                score += 0
                 reasons.append(f"Channel works from the Floor (**{marg_flr:.1f}%** margin), but buying at **${cur_price:.2f}** only leaves **{marg_now:.1f}%**.")
             else:
                 score -= 2
@@ -1427,7 +1419,7 @@ with tab2:
             elif score >= 0:
                 st.warning(f"🟡 **NEUTRAL / WAIT FOR BETTER ENTRY** — Target buy at or below **${max_buy_for_ceil:.2f}** (near **${floor_val:.2f}** Floor) for {target_margin_pct}%+ margin.")
             else:
-                st.error(f"🛑 **CAUTION / PASS FOR NOW** — Weak spread, high channel position, or seasonal headwind.")
+                st.error("🛑 **CAUTION / PASS FOR NOW** — Weak spread, high channel position, or seasonal headwind.")
 
             for r_line in reasons:
                 st.markdown(f"* {r_line}")
@@ -1437,12 +1429,12 @@ with tab2:
                 "or roster changes can override historical patterns."
             )
 
-            # Seasonality KPIs & Monthly Bar Chart
             sk1, sk2, sk3, sk4 = st.columns(4)
+            sk1_sub = f"vs {fwd_info['cur_month_name']} baseline ({fwd_info['fwd_sales_total']} fwd sales)" if fwd_info else None
             sk1.metric(
                 f"Est. 3–6 Mo Seasonal Tilt ({fwd_window_str})",
                 f"{sc_pct:+.1f}%" if sc_pct is not None else "Insufficient Data",
-                f"vs {fwd_info['cur_month_name']} baseline ({fwd_info['fwd_sales_total']} fwd sales)" if fwd_info else None
+                sk1_sub
             )
             sk2.metric("Best Month in 3–6 Mo Window", fwd_info["best_fwd_month"] if (fwd_info and fwd_info["best_fwd_month"]) else "N/A")
             sk3.metric("90-Day Momentum (30d vs Prior 60d)", f"{mom_90d:+.1f}%" if mom_90d is not None else "N/A")
@@ -1456,4 +1448,12 @@ with tab2:
                     st.dataframe(
                         df_2y.sort_values("Date", ascending=False).head(50),
                         column_config={
-                            "Price ($)": st.
+                            "Price ($)": st.column_config.NumberColumn(format="$%.2f"),
+                            "URL": st.column_config.LinkColumn("Link", display_text="View"),
+                        },
+                        hide_index=True,
+                        use_container_width=True,
+                    )
+
+        with st.expander("🔧 Raw /v1/alt/sales JSON (Debug — Gem Rate Stripped)"):
+            st.json(strip_gem_rate_keys(t2["raw_json"]))
