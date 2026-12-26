@@ -13,6 +13,19 @@ from zoneinfo import ZoneInfo
 # --- Page Config ---
 st.set_page_config(page_title="Grassi Cards: 4-Tab Deal & Discovery Suite", layout="wide")
 st.title("📈 Grassi Cards: Deal Evaluator, Discovery & Flip Hunter")
+# --- 1-Stop Quick Links Bar ---
+ql1, ql2, ql3, ql4, ql5 = st.columns(5)
+with ql1:
+    st.link_button("🏪 My eBay Store", "https://www.ebay.com/str/grassicards", use_container_width=True)
+with ql2:
+    st.link_button("📊 Card Ladder", "https://www.cardladder.com/", use_container_width=True)
+with ql3:
+    st.link_button("🗂️ PSA", "https://psacard.com/", use_container_width=True)
+with ql4:
+    st.link_button("🎯 Myibidder", "https://www.myibidder.com/", use_container_width=True)
+with ql5:
+    st.link_button("⚡ Gixen", "https://www.gixen.com/", use_container_width=True)
+st.divider()
 
 COMPSNIPER_BASE = "https://api.compsniper.com"
 
