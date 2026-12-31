@@ -11,8 +11,9 @@ from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
 # --- Page Config ---
-st.set_page_config(page_title="Grassi Cards: 4-Tab Deal & Discovery Suite", layout="wide")
+st.set_page_config(page_title="Grassi Cards: Deal & Discovery Suite", layout="wide")
 st.title("📈 Grassi Cards: Deal Evaluator, Discovery & Flip Hunter")
+
 # --- 1-Stop Quick Links Bar ---
 ql1, ql2, ql3, ql4, ql5 = st.columns(5)
 with ql1:
@@ -20,7 +21,7 @@ with ql1:
 with ql2:
     st.link_button("📊 Card Ladder", "https://www.cardladder.com/", use_container_width=True)
 with ql3:
-    st.link_button("🗂️ PSA", "https://psacard.com/", use_container_width=True)
+    st.link_button("🗂️ CardLuma", "https://cardluma.com/", use_container_width=True)
 with ql4:
     st.link_button("🎯 Myibidder", "https://www.myibidder.com/", use_container_width=True)
 with ql5:
@@ -151,7 +152,7 @@ def load_secret(key_name):
 
 # --- Initialize Session State ---
 for state_key in (
-    "tab1_data", "tab1_gem_data", "tab2_alt_data", "tab2_alt_search",
+    "tab1_data", "tab1_gem_data", "tab1_graded_data", "tab2_alt_data", "tab2_alt_search",
     "tab3_rel_data", "tab3_batch_scores", "tab3_radar_data",
     "tab3_psa_sets", "tab3_psa_set_raw", "tab4_results", "last_quota"
 ):
@@ -501,6 +502,69 @@ def calc_ebay_sale_breakdown(sale_price, fee_cfg, is_raw_item=False):
     }
 
 
+def _raw_net_proceeds(sale_price, fee_cfg, is_raw_item=False):
+    """Unrounded net proceeds for exact numerical root-finding across eBay fee tiers."""
+    if sale_price <= 0:
+        return 0.0
+    is_store = bool(fee_cfg.get("is_store", True))
+    promoted_pct = float(fee_cfg.get("promoted_pct", 2.0))
+    buyer_pays_shipping = bool(fee_cfg.get("buyer_pays_shipping", True))
+    handling_fee = float(fee_cfg.get("handling_fee", 2.0))
+    sales_tax_pct = float(fee_cfg.get("sales_tax_pct", 7.5))
+
+    if is_raw_item and sale_price <= 20.0:
+        actual_postage = float(fee_cfg.get("outbound_raw_postage", 1.25))
+    else:
+        actual_postage = float(fee_cfg.get("outbound_slab_postage", 7.00))
+
+    buyer_ship_charged = (actual_postage + handling_fee) if buyer_pays_shipping else handling_fee
+    pre_tax_total = sale_price + buyer_ship_charged
+    fee_basis = pre_tax_total * (1.0 + (sales_tax_pct / 100.0))
+
+    threshold = 2500.0 if is_store else 7500.0
+    rate = 0.1235 if is_store else 0.1325
+    fvf = (min(fee_basis, threshold) * rate) + (max(0.0, fee_basis - threshold) * 0.0235)
+    per_order = 0.30 if pre_tax_total <= 10.0 else 0.40
+    promoted = fee_basis * (promoted_pct / 100.0)
+    return pre_tax_total - fvf - per_order - promoted - actual_postage
+
+
+def solve_required_exit_price(buy_cost, target_pct, fee_cfg, profit_basis="ROI", is_raw_item=False):
+    """
+    Solves for the exact eBay sale price needed to achieve target_pct as either:
+    - ROI:        (Net Proceeds - Buy Cost) / Buy Cost >= target_pct / 100
+    - Net Margin: (Net Proceeds - Buy Cost) / Exit Price >= target_pct / 100
+    Handles the $2,500 Store FVF drop and $10 per-order fee step cleanly.
+    """
+    if buy_cost is None or buy_cost <= 0:
+        return None
+    t = max(0.0, float(target_pct)) / 100.0
+
+    def gap(exit_p):
+        net_p = _raw_net_proceeds(exit_p, fee_cfg, is_raw_item=is_raw_item)
+        if profit_basis == "ROI":
+            return (net_p - buy_cost) - (buy_cost * t)
+        return (net_p - buy_cost) - (exit_p * t)
+
+    lo = 0.01
+    hi = max(1000.0, buy_cost * 20.0)
+    for _ in range(12):
+        if gap(hi) >= 0:
+            break
+        hi *= 2.0
+    if gap(hi) < 0:
+        return None
+
+    for _ in range(64):
+        mid = (lo + hi) / 2.0
+        if gap(mid) >= 0:
+            hi = mid
+        else:
+            lo = mid
+
+    return round(hi, 2)
+
+
 def calc_flip_metrics(buy_cost, exit_price, fee_cfg, is_raw_item=False):
     if exit_price is None or exit_price <= 0:
         return None, None, 0.0
@@ -788,7 +852,6 @@ def extract_card_num_from_title(title):
 
 
 def extract_player_hint_from_title(title, query_str=""):
-    """Extracts a short readable player/card hint by removing query words, card numbers, and noise."""
     if not title:
         return ""
     q_words = set(re.findall(r"[a-z0-9]+", query_str.lower()))
@@ -808,7 +871,6 @@ def extract_player_hint_from_title(title, query_str=""):
 
 
 def extract_year_set_hint(title, player_query=""):
-    """Extracts a short Year + Set hint when scanning a single player across multiple sets."""
     if not title:
         return ""
     yr_m = re.search(r"\b((?:19|20)\d{2}(?:-\d{2})?)\b", title)
@@ -985,13 +1047,61 @@ def parse_scrape_buckets(
     return cleaned_buckets, len(items), outliers_removed, psa10_30d
 
 
+def parse_single_grade_comps(
+    raw_data, target_grade_str, fallback_slab_ship, mode, specific_parallel,
+    exclude_csv, exclude_numbered, player, card_set, card_num
+):
+    """Extracts trimmed recent sold comps for any single graded slab (e.g., PSA 10, PSA 9, BGS 9.5, SGC 10)."""
+    payload = raw_data.get("data", raw_data) if isinstance(raw_data, dict) else {}
+    if not isinstance(payload, dict):
+        payload = {}
+    items = payload.get("items") or payload.get("results") or payload.get("listings") or []
+    cutoff_30d = datetime.now(timezone.utc) - timedelta(days=30)
+    matched = []
+    sales_30d = 0
+
+    for item in items:
+        if str(item.get("matchQuality", "")).strip().lower() == "similar":
+            continue
+        title = item.get("title", "")
+        subtitle = item.get("subtitle") or ""
+        if not matches_card_identity(
+            title, mode, specific_parallel, exclude_csv, exclude_numbered,
+            player=player, card_set=card_set, card_num=card_num, subtitle=subtitle
+        ):
+            continue
+        if not matches_grade_condition(title, "Graded", target_grade_str):
+            continue
+
+        price, p_src = extract_comp_price(item)
+        if price <= 0:
+            continue
+
+        raw_ship = item.get("shippingPrice") if item.get("shippingPrice") is not None else item.get("shipping")
+        ship = clean_float(raw_ship, default=fallback_slab_ship)
+        sold_dt = parse_iso_date(item.get("endedAt") or item.get("soldDate") or item.get("date"))
+        if sold_dt and sold_dt >= cutoff_30d:
+            sales_30d += 1
+
+        matched.append({
+            "Date": sold_dt.strftime("%Y-%m-%d") if sold_dt else "N/A",
+            "Price Source": p_src,
+            "Title": title,
+            "Sold Price ($)": round(price, 2),
+            "Shipping ($)": round(ship, 2),
+            "Total ($)": round(price + ship, 2),
+            "URL": item.get("url") or item.get("itemWebUrl") or None,
+        })
+
+    filtered_m, dropped_cnt = filter_suspected_parallels(matched)
+    tagged = tag_initial_outliers(filtered_m)
+    return tagged, len(items), dropped_cnt, sales_30d
+
+
 def parse_release_liquidity_240(
     raw_data, scope_mode, query_text, p_mode, spec_parallel, exclude_csv,
     exclude_numbered, min_price, max_price, min_sales, fee_cfg
 ):
-    """
-    Groups 240 recent PSA 10 sales from a single Release or Player into liquid grading candidates.
-    """
     payload = raw_data.get("data", raw_data) if isinstance(raw_data, dict) else {}
     if not isinstance(payload, dict):
         payload = {}
@@ -1634,92 +1744,461 @@ if player_name.strip() and set_name.strip():
 # --- Main 4-Tab Suite ---
 # =====================================================================
 tab1, tab2, tab3, tab4 = st.tabs([
-    "💎 Tab 1: Raw-to-PSA Grading Check",
+    "💎 Tab 1: Deal Evaluator (Raw→PSA & Graded Buy-Now)",
     "📈 Tab 2: 2-Year Channel & 3–6 Mo Outlook",
     "🔭 Tab 3: Grading Discovery & Liquidity",
     "🎯 Tab 4: Live BIN & Auction Flip Hunter (Free)"
 ])
 
 # =====================================================================
-# TAB 1: RAW-TO-PSA GRADING CHECK
+# TAB 1: RAW-TO-PSA GRADING CHECK + GRADED CARD BUY-NOW EVALUATOR
 # =====================================================================
 with tab1:
-    st.caption(
-        "Pulls up to **240 recent eBay sales** in **1 CompSniper credit** (strict `exactMatch`, accepted Best Offers, "
-        "Double-Prizm/Mosaic catches, and 1.65x price-outlier filtering) and splits them locally into **Raw**, **PSA 10**, and **PSA 9**."
+    t1_mode = st.radio(
+        "Evaluation Mode",
+        ["💎 Buy Raw → Grade PSA", "🏷️ Buy Graded Slab → Flip Now"],
+        horizontal=True,
+        key="t1_mode_switch"
     )
+    st.divider()
 
-    if st.button("Pull Raw, PSA 10 & PSA 9 Sold Comps (1 Credit)", type="primary", key="btn_t1_pull"):
-        if not COMPSNIPER_API_KEY:
-            st.error("Add your COMPSNIPER_API_KEY in the sidebar or Streamlit Secrets first.")
-        elif not player_name.strip() or not set_name.strip():
-            st.warning("Enter both Player Name and Set Name above.")
-        elif parallel_mode == "Specific Parallel" and not specific_parallel.strip():
-            st.warning("Enter a Target Parallel Keyword (or switch to Base Only).")
-        else:
-            q_combined = build_scrape_query(
-                player_name, set_name, card_number, parallel_mode, specific_parallel, exclude_keywords
-            )
-            try:
-                with st.spinner("Pulling 240 recent sales & filtering Raw / PSA 10 / PSA 9..."):
-                    raw_json, quota = fetch_scrape_240_cached(COMPSNIPER_API_KEY, q_combined, relevance_flag="false")
-                    st.session_state["last_quota"] = quota
-                    buckets, raw_count, outliers_removed, psa10_30d = parse_scrape_buckets(
-                        raw_json, fallback_raw_ship, fallback_slab_ship,
-                        parallel_mode, specific_parallel, exclude_keywords, exclude_numbered,
-                        player_name, set_name, card_number
-                    )
-                    st.session_state["tab1_gem_data"] = None
-                    st.session_state["tab1_data"] = {
-                        "run_id": uuid.uuid4().hex[:8],
-                        "query": q_combined,
-                        "player": player_name.strip(),
-                        "set_name": set_name.strip(),
-                        "card_number": card_number.strip(),
-                        "parallel_mode": parallel_mode,
-                        "specific_parallel": specific_parallel.strip(),
-                        "exclude_keywords": exclude_keywords,
-                        "exclude_numbered": exclude_numbered,
-                        "raw_scanned": raw_count,
-                        "psa10_30d": psa10_30d,
-                        "buckets": buckets,
-                        "outliers_removed": outliers_removed,
-                        "raw_json": raw_json,
-                    }
-            except Exception as e:
-                st.error(str(e))
-
-    t1 = st.session_state.get("tab1_data")
-    if t1:
-        out_map = t1.get("outliers_removed") or {}
-        total_out_dropped = sum(out_map.values())
-        outlier_note = f" | Auto-dropped **{total_out_dropped}** suspected parallel outlier(s)" if total_out_dropped > 0 else ""
+    # -----------------------------------------------------------------
+    # MODE A: BUY RAW -> GRADE PSA
+    # -----------------------------------------------------------------
+    if t1_mode.startswith("💎"):
         st.caption(
-            f"Scanned **{t1['raw_scanned']}** recent sales | PSA 10 30-day velocity: **{t1.get('psa10_30d', 0)}** sales"
-            f"{outlier_note} | Query: `{t1['query']}`"
+            "Pulls up to **240 recent eBay sales** in **1 CompSniper credit** (strict `exactMatch`, accepted Best Offers, "
+            "Double-Prizm/Mosaic catches, and 1.65x price-outlier filtering) and splits them locally into **Raw**, **PSA 10**, and **PSA 9**."
         )
 
-        b_raw, b_10, b_9 = st.tabs([
-            f"Raw Comps ({len(t1['buckets']['RAW'])})",
-            f"PSA 10 Comps ({len(t1['buckets']['PSA 10'])})",
-            f"PSA 9 Comps ({len(t1['buckets']['PSA 9'])})",
-        ])
+        if st.button("Pull Raw, PSA 10 & PSA 9 Sold Comps (1 Credit)", type="primary", key="btn_t1_pull"):
+            if not COMPSNIPER_API_KEY:
+                st.error("Add your COMPSNIPER_API_KEY in the sidebar or Streamlit Secrets first.")
+            elif not player_name.strip() or not set_name.strip():
+                st.warning("Enter both Player Name and Set Name above.")
+            elif parallel_mode == "Specific Parallel" and not specific_parallel.strip():
+                st.warning("Enter a Target Parallel Keyword (or switch to Base Only).")
+            else:
+                q_combined = build_scrape_query(
+                    player_name, set_name, card_number, parallel_mode, specific_parallel, exclude_keywords
+                )
+                try:
+                    with st.spinner("Pulling 240 recent sales & filtering Raw / PSA 10 / PSA 9..."):
+                        raw_json, quota = fetch_scrape_240_cached(COMPSNIPER_API_KEY, q_combined, relevance_flag="false")
+                        st.session_state["last_quota"] = quota
+                        buckets, raw_count, outliers_removed, psa10_30d = parse_scrape_buckets(
+                            raw_json, fallback_raw_ship, fallback_slab_ship,
+                            parallel_mode, specific_parallel, exclude_keywords, exclude_numbered,
+                            player_name, set_name, card_number
+                        )
+                        st.session_state["tab1_gem_data"] = None
+                        st.session_state["tab1_data"] = {
+                            "run_id": uuid.uuid4().hex[:8],
+                            "query": q_combined,
+                            "player": player_name.strip(),
+                            "set_name": set_name.strip(),
+                            "card_number": card_number.strip(),
+                            "parallel_mode": parallel_mode,
+                            "specific_parallel": specific_parallel.strip(),
+                            "exclude_keywords": exclude_keywords,
+                            "exclude_numbered": exclude_numbered,
+                            "raw_scanned": raw_count,
+                            "psa10_30d": psa10_30d,
+                            "buckets": buckets,
+                            "outliers_removed": outliers_removed,
+                            "raw_json": raw_json,
+                        }
+                except Exception as e:
+                    st.error(str(e))
 
-        def render_bucket_editor(tab_obj, bucket_key, fallback_grade_arg):
-            with tab_obj:
-                rows = t1["buckets"][bucket_key]
-                dropped_here = out_map.get(bucket_key, 0)
-                if dropped_here > 0:
-                    st.caption(f"Filtered out **{dropped_here}** severe price outlier(s) (>1.65x or <0.45x median) before taking latest 10.")
+        t1 = st.session_state.get("tab1_data")
+        if t1:
+            out_map = t1.get("outliers_removed") or {}
+            total_out_dropped = sum(out_map.values())
+            outlier_note = f" | Auto-dropped **{total_out_dropped}** suspected parallel outlier(s)" if total_out_dropped > 0 else ""
+            st.caption(
+                f"Scanned **{t1['raw_scanned']}** recent sales | PSA 10 30-day velocity: **{t1.get('psa10_30d', 0)}** sales"
+                f"{outlier_note} | Query: `{t1['query']}`"
+            )
 
-                avg_tot, avg_item, kept_n = 0.0, 0.0, 0
-                if rows:
-                    df_b = pd.DataFrame(rows)[
+            b_raw, b_10, b_9 = st.tabs([
+                f"Raw Comps ({len(t1['buckets']['RAW'])})",
+                f"PSA 10 Comps ({len(t1['buckets']['PSA 10'])})",
+                f"PSA 9 Comps ({len(t1['buckets']['PSA 9'])})",
+            ])
+
+            def render_bucket_editor(tab_obj, bucket_key, fallback_grade_arg):
+                with tab_obj:
+                    rows = t1["buckets"][bucket_key]
+                    dropped_here = out_map.get(bucket_key, 0)
+                    if dropped_here > 0:
+                        st.caption(f"Filtered out **{dropped_here}** severe price outlier(s) (>1.65x or <0.45x median) before taking latest 10.")
+
+                    avg_tot, avg_item, kept_n = 0.0, 0.0, 0
+                    if rows:
+                        df_b = pd.DataFrame(rows)[
+                            ["Include", "Trim Note", "Date", "Price Source", "Title", "Sold Price ($)", "Shipping ($)", "Total ($)", "URL"]
+                        ]
+                        ed = st.data_editor(
+                            df_b,
+                            key=f"ed_{bucket_key}_{t1['run_id']}_{len(rows)}",
+                            column_config={
+                                "Include": st.column_config.CheckboxColumn("Use?", default=True),
+                                "Sold Price ($)": st.column_config.NumberColumn(format="$%.2f"),
+                                "Shipping ($)": st.column_config.NumberColumn(format="$%.2f"),
+                                "Total ($)": st.column_config.NumberColumn(format="$%.2f"),
+                                "URL": st.column_config.LinkColumn("eBay", display_text="View"),
+                            },
+                            disabled=["Trim Note", "Date", "Price Source", "Title", "Sold Price ($)", "Shipping ($)", "Total ($)", "URL"],
+                            hide_index=True,
+                            use_container_width=True,
+                        )
+                        inc = ed[ed["Include"].fillna(False)]
+                        kept_n = len(inc)
+                        if kept_n > 0:
+                            avg_tot = round(float(inc["Total ($)"].mean()), 2)
+                            avg_item = round(float(inc["Sold Price ($)"].mean()), 2)
+                    else:
+                        st.info(f"No {bucket_key} sales landed inside the 240-row combined scrape.")
+
+                    if len(rows) < 3:
+                        if st.button(f"Fallback: Pull Dedicated {bucket_key} Comps (1 Credit)", key=f"fb_{bucket_key}_{t1['run_id']}"):
+                            q_fb = build_scrape_query(
+                                t1["player"], t1["set_name"], t1["card_number"],
+                                t1["parallel_mode"], t1["specific_parallel"], t1["exclude_keywords"],
+                                force_grade=fallback_grade_arg
+                            )
+                            try:
+                                with st.spinner(f"Pulling dedicated {bucket_key} comps..."):
+                                    fb_json, quota = fetch_scrape_240_cached(COMPSNIPER_API_KEY, q_fb, relevance_flag="true")
+                                    st.session_state["last_quota"] = quota
+                                    fb_buckets, _, fb_outliers, fb_p10_30d = parse_scrape_buckets(
+                                        fb_json, fallback_raw_ship, fallback_slab_ship,
+                                        t1["parallel_mode"], t1["specific_parallel"],
+                                        t1["exclude_keywords"], t1["exclude_numbered"],
+                                        t1["player"], t1["set_name"], t1["card_number"]
+                                    )
+                                    t1["buckets"][bucket_key] = fb_buckets[bucket_key]
+                                    if bucket_key == "PSA 10":
+                                        t1["psa10_30d"] = fb_p10_30d
+                                    if "outliers_removed" not in t1 or t1["outliers_removed"] is None:
+                                        t1["outliers_removed"] = {}
+                                    t1["outliers_removed"][bucket_key] = fb_outliers[bucket_key]
+                                    st.session_state["tab1_data"] = t1
+                                    st.rerun()
+                            except Exception as e:
+                                st.error(str(e))
+                    return avg_tot, avg_item, kept_n
+
+            raw_avg_allin, raw_avg_item, raw_n = render_bucket_editor(b_raw, "RAW", "RAW_ONLY")
+            p10_avg_allin, p10_avg_item, p10_n = render_bucket_editor(b_10, "PSA 10", "PSA 10")
+            p9_avg_allin, p9_avg_item, p9_n = render_bucket_editor(b_9, "PSA 9", "PSA 9")
+
+            # --- 0-Credit GemRate Quick Lookup + Optional 1-Credit Cert Lookup ---
+            st.markdown("#### 🏆 Check Gem Rate (0 Credits via GemRate)")
+            gemrate_query = build_default_psa_query(
+                t1["set_name"], t1["player"], t1["card_number"], t1["specific_parallel"]
+            )
+            gr_col1, gr_col2 = st.columns([3, 1.5])
+            with gr_col1:
+                st.code(gemrate_query, language=None)
+            with gr_col2:
+                st.link_button(
+                    "🔎 Open GemRate Search",
+                    "https://www.gemrate.com/universal-search",
+                    use_container_width=True,
+                    help="Hover the left box to click Copy, open GemRate Universal Search, and paste."
+                )
+
+            with st.expander("Optional: Pull Official PSA Gem Rate by Cert # (1 Credit)", expanded=False):
+                cert_for_gem = st.text_input(
+                    "Paste any PSA Cert # of this exact card",
+                    placeholder="e.g., 85123456",
+                    key=f"t1_cert_{t1['run_id']}"
+                ).strip()
+                if st.button("Pull Gem Rate by Cert # (1 Credit)", key="btn_t1_cert"):
+                    if not cert_for_gem:
+                        st.warning("Enter a PSA Cert # first.")
+                    else:
+                        try:
+                            with st.spinner("Fetching /v1/psa/cert..."):
+                                cj, quota = fetch_psa_cert_cached(COMPSNIPER_API_KEY, cert_for_gem)
+                                st.session_state["last_quota"] = quota
+                                parsed_gem = parse_gem_rate_response(cj, source_kind="cert")
+                                last_nm = t1["player"].split()[-1].lower() if t1["player"] else ""
+                                desc_low = (parsed_gem.get("description") or "").lower()
+                                if last_nm and desc_low and last_nm not in desc_low:
+                                    st.warning(
+                                        f"Cert mismatch: PSA returned '{parsed_gem['description']}', "
+                                        f"which does not appear to match '{t1['player']}'. Gem Rate was not applied."
+                                    )
+                                else:
+                                    st.session_state["tab1_gem_data"] = parsed_gem
+                        except Exception as e:
+                            st.error(str(e))
+
+                gem_obj = st.session_state.get("tab1_gem_data")
+                if gem_obj:
+                    gem_str = f"{gem_obj['gem_rate']:.1f}%" if gem_obj["gem_rate"] is not None else "N/A"
+                    pop10_str = f"{gem_obj['pop_10']:,}" if gem_obj["pop_10"] is not None else "N/A"
+                    tot_str = f"{gem_obj['total_pop']:,}" if gem_obj["total_pop"] is not None else "N/A"
+                    st.info(
+                        f"**Matched PSA Card:** {gem_obj['description'] or 'Unknown'} | "
+                        f"**Gem Rate:** {gem_str} | "
+                        f"**PSA 10 Pop:** {pop10_str} / **Total:** {tot_str}"
+                    )
+
+            # --- Grading Decision Inputs ---
+            st.divider()
+            st.subheader("🧮 PSA Grading Breakdown & Verdict")
+
+            gem_obj = st.session_state.get("tab1_gem_data")
+            default_gem = float(gem_obj["gem_rate"]) if (gem_obj and gem_obj.get("gem_rate") is not None) else 40.0
+
+            in1, in2, in3, in4 = st.columns(4)
+            with in1:
+                raw_buy_cost = st.number_input(
+                    "Raw Buy Cost All-In ($)", value=float(raw_avg_allin), min_value=0.0, step=1.0,
+                    key=f"raw_in_{t1['run_id']}_{raw_avg_allin}",
+                    help="0% purchase tax applied. Adjust to the actual raw listing price you are eyeing."
+                )
+            with in2:
+                psa10_exit = st.number_input(
+                    "Est. PSA 10 Resale ($)", value=float(p10_avg_item), min_value=0.0, step=5.0,
+                    key=f"p10_in_{t1['run_id']}_{p10_avg_item}",
+                    help="Pre-filled from trimmed PSA 10 item-only sold avg."
+                )
+            with in3:
+                psa9_exit = st.number_input(
+                    "Est. PSA 9 Resale ($)", value=float(p9_avg_item), min_value=0.0, step=5.0,
+                    key=f"p9_in_{t1['run_id']}_{p9_avg_item}",
+                    help="Pre-filled from trimmed PSA 9 item-only sold avg."
+                )
+            with in4:
+                est_gem_rate = st.number_input(
+                    "Est. Gem Rate (%)", value=min(100.0, max(0.0, default_gem)), min_value=0.0, max_value=100.0, step=1.0,
+                    key=f"gem_in_{t1['run_id']}_{default_gem}",
+                    help="Enter GemRate's PSA 10 % (subtract 5-15 pts for unseen online raw; cap at 65-75% in-hand)."
+                )
+
+            s1, s2, s3, s4 = st.columns([2, 1, 1, 1])
+            with s1:
+                selected_tier_name = st.selectbox(
+                    "Selected PSA Service Level",
+                    [f"{t['name']} (${t['price']:.2f} | max ${t['max_insured']:,} | {t['min_days']}–{t['max_days']} biz days)" for t in PSA_SERVICE_LEVELS],
+                    index=0,
+                    key=f"tier_sel_{t1['run_id']}"
+                )
+                tier_key = selected_tier_name.split(" (")[0]
+                tier = PSA_TIER_MAP[tier_key]
+            with s2:
+                sub_size = st.number_input("Cards in Submission", min_value=1, max_value=100, value=15, step=1, key=f"subsz_{t1['run_id']}")
+            with s3:
+                inbound_ship = st.number_input("Inbound Ship / Card ($)", min_value=0.0, value=1.50, step=0.50, key=f"insh_{t1['run_id']}")
+            with s4:
+                ret_ship_card, ret_ship_tot = calc_psa_return_ship_per_card(sub_size, psa10_exit)
+                st.metric("PSA Return Ship/Card", f"${ret_ship_card:.2f}", f"${ret_ship_tot:.2f} order")
+
+            if psa10_exit > 0:
+                all_in_grade = round(tier["price"] + ret_ship_card + inbound_ship, 2)
+                econ = calc_grading_economics(
+                    raw_buy_cost, all_in_grade, est_gem_rate, psa10_exit, psa9_exit,
+                    FEE_CFG, target_margin_pct
+                )
+                today_dt = date.today()
+                est_back_min = add_business_days(today_dt, tier["min_days"] + 8)
+                est_back_max = add_business_days(today_dt, tier["max_days"] + 8)
+
+                warnings_list = []
+                if psa10_exit > tier["max_insured"]:
+                    warnings_list.append(f"⚠️ **Upcharge Risk:** Est. PSA 10 (${psa10_exit:.2f}) exceeds {tier['name']}'s ${tier['max_insured']:,} max insured value.")
+                if tier["name"] == "Bulk" and sub_size < 15:
+                    warnings_list.append("⚠️ **Bulk Minimum:** PSA Bulk requires 15+ cards (Collectors Club). Switch to **Value ($39.99)** for smaller orders.")
+                for w_msg in warnings_list:
+                    st.warning(w_msg)
+
+                be_gem_str = f"{econ['be_gem']:.1f}%" if econ["be_gem"] is not None else ">100% (impossible)"
+                target_gem_note = (
+                    f" (Need {econ['target_gem']:.1f}% gem rate to hit {target_margin_pct}% margin)"
+                    if econ["target_gem"] is not None
+                    else ""
+                )
+
+                if econ["profit_if_10"] <= 0 or econ["ev_profit"] <= 0:
+                    reason_tail = (
+                        "Even a PSA 10 loses money after fees."
+                        if econ["profit_if_10"] <= 0
+                        else f"Break-even requires a {be_gem_str} gem rate."
+                    )
+                    st.error(
+                        f"🛑 **PASS — Do Not Grade at {tier['name']}** | "
+                        f"All-in cost **${econ['total_cost']:.2f}** vs. EV Profit **${econ['ev_profit']:+.2f}** ({econ['ev_margin']:+.1f}% margin). "
+                        f"{reason_tail}"
+                    )
+                elif econ["ev_margin"] >= target_margin_pct:
+                    st.success(
+                        f"✅ **GO — Worth Grading at {tier['name']}** | "
+                        f"Est. EV Profit **${econ['ev_profit']:+.2f}** (**{econ['ev_margin']:.1f}%** margin, beats your {target_margin_pct}% target) | "
+                        f"Break-Even Gem Rate: **{be_gem_str}** | Max Raw Buy: **${econ['max_raw_buy']:.2f}** | "
+                        f"Est. Back: **{est_back_min.strftime('%b %d')}–{est_back_max.strftime('%b %d, %Y')}**"
+                    )
+                else:
+                    st.warning(
+                        f"🟡 **BORDERLINE — Positive EV but Below {target_margin_pct}% Target** | "
+                        f"Est. EV Profit **${econ['ev_profit']:+.2f}** ({econ['ev_margin']:.1f}% margin) | "
+                        f"Break-Even Gem Rate: **{be_gem_str}**{target_gem_note} | Max Raw Buy for {target_margin_pct}%: **${econ['max_raw_buy']:.2f}**."
+                    )
+
+                k1, k2, k3, k4, k5 = st.columns(5)
+                k1.metric("All-In Cost", f"${econ['total_cost']:.2f}", f"Raw ${raw_buy_cost:.2f} + Grade ${all_in_grade:.2f}")
+                k2.metric("If PSA 10 (Net)", f"${econ['profit_if_10']:+.2f}", f"Net proceeds ${econ['net10']:.2f}")
+                k3.metric("If PSA 9 (Net)", f"${econ['profit_if_9']:+.2f}", f"Recovers {econ['psa9_recovery_pct']:.0f}% of cost")
+                k4.metric("Expected Value (EV)", f"${econ['ev_profit']:+.2f}", f"{econ['ev_margin']:+.1f}% margin @ {est_gem_rate:.0f}% gem")
+                k5.metric("Break-Even Gem Rate", be_gem_str, f"Max raw buy: ${econ['max_raw_buy']:.2f}")
+
+                st.caption(
+                    f"Simplified 2-outcome PSA 10 / PSA 9 model (a PSA 8 or lower reduces real EV). {FEE_SUMMARY_CAPTION}"
+                )
+
+                if st.button("➕ Add Raw-to-PSA Target to Watchlist (Hunt Raw in Tab 4)", key=f"wl_add_t1_{t1['run_id']}"):
+                    replaced = add_to_watchlist({
+                        "Active": True,
+                        "Strategy": "Buy Raw -> PSA",
+                        "Player": t1["player"],
+                        "Set": t1["set_name"],
+                        "Card #": t1["card_number"],
+                        "Parallel Mode": t1["parallel_mode"],
+                        "Specific Parallel": t1["specific_parallel"],
+                        "Hunt Condition": "Raw (Ungraded)",
+                        "Hunt Grade": "",
+                        "Est. Exit ($)": econ["ev_gross"],
+                        "Max Buy ($)": econ["max_raw_buy"],
+                        "Min Profit %": target_margin_pct,
+                        "Gem Rate (%)": est_gem_rate,
+                        "Notes": f"{tier['name']} | PSA10 ${psa10_exit:.0f} / PSA9 ${psa9_exit:.0f} | BE {be_gem_str}",
+                    })
+                    st.success("Updated Watchlist entry!" if replaced else "Added to Watchlist! Open Tab 4 to hunt live raw listings.")
+
+                with st.expander("📊 Compare All PSA Service Levels Side-by-Side"):
+                    comp_rows = []
+                    for t in PSA_SERVICE_LEVELS[:7]:
+                        g_cost = round(t["price"] + ret_ship_card + inbound_ship, 2)
+                        e_t = calc_grading_economics(
+                            raw_buy_cost, g_cost, est_gem_rate, psa10_exit, psa9_exit,
+                            FEE_CFG, target_margin_pct
+                        )
+                        b_min = add_business_days(today_dt, t["min_days"] + 8)
+                        b_max = add_business_days(today_dt, t["max_days"] + 8)
+                        flg = []
+                        if psa10_exit > t["max_insured"]:
+                            flg.append("⚠️ Upcharge")
+                        if t["name"] == "Bulk" and sub_size < 15:
+                            flg.append("⚠️ 15+ min")
+                        be_str_t = f"{e_t['be_gem']:.1f}%" if e_t["be_gem"] is not None else ">100%"
+                        comp_rows.append({
+                            "PSA Tier": t["name"],
+                            "Tier Fee ($)": t["price"],
+                            "All-In Grade ($)": g_cost,
+                            "Est. Back (+8d transit)": f"{b_min.strftime('%b %d')}–{b_max.strftime('%b %d')}",
+                            "If PSA 10 ($)": e_t["profit_if_10"],
+                            "If PSA 9 ($)": e_t["profit_if_9"],
+                            "EV Profit ($)": e_t["ev_profit"],
+                            "EV Margin (%)": e_t["ev_margin"],
+                            "Max Raw Buy ($)": e_t["max_raw_buy"],
+                            "Break-Even Gem": be_str_t,
+                            "Notes": " | ".join(flg) if flg else t["note"],
+                        })
+                    st.dataframe(
+                        pd.DataFrame(comp_rows),
+                        column_config={
+                            "Tier Fee ($)": st.column_config.NumberColumn(format="$%.2f"),
+                            "All-In Grade ($)": st.column_config.NumberColumn(format="$%.2f"),
+                            "If PSA 10 ($)": st.column_config.NumberColumn(format="$%.2f"),
+                            "If PSA 9 ($)": st.column_config.NumberColumn(format="$%.2f"),
+                            "EV Profit ($)": st.column_config.NumberColumn(format="$%.2f"),
+                            "EV Margin (%)": st.column_config.NumberColumn(format="%.1f%%"),
+                            "Max Raw Buy ($)": st.column_config.NumberColumn(format="$%.2f"),
+                        },
+                        hide_index=True,
+                        use_container_width=True,
+                    )
+            else:
+                st.info("Enter an **Est. PSA 10 Resale ($)** above (or use the fallback button in the PSA 10 Comps tab) to calculate the grading verdict.")
+
+    # -----------------------------------------------------------------
+    # MODE B: BUY GRADED SLAB -> FLIP NOW (BUY-NOW & EXIT PRICE SOLVER)
+    # -----------------------------------------------------------------
+    else:
+        st.caption(
+            "Evaluate whether a **graded slab** is a good buy right now. Use **0-credit manual mode** by typing a known market price "
+            "(from Card Ladder or eBay) below, or optionally pull **1-credit recent eBay comps** (`count=240`) to benchmark the current market automatically."
+        )
+
+        g1, g2, g3 = st.columns([1.2, 1.0, 2.2])
+        with g1:
+            gb_grader = st.selectbox("Grader", ["PSA", "BGS", "SGC", "CGC"], index=0, key="t1g_grader")
+        with g2:
+            gb_grade = st.text_input("Grade", value="10", placeholder="e.g., 10, 9, 9.5", key="t1g_grade").strip()
+        with g3:
+            target_slab_str = f"{gb_grader} {gb_grade}".strip()
+            st.write("")
+            st.write("")
+            if st.button(f"Optional: Pull Recent {target_slab_str} Sold Comps (1 Credit)", key="btn_t1g_pull"):
+                if not COMPSNIPER_API_KEY:
+                    st.error("Add your COMPSNIPER_API_KEY in the sidebar or Streamlit Secrets first.")
+                elif not player_name.strip() or not set_name.strip():
+                    st.warning("Enter both Player Name and Set Name in the top bar first (or skip comps and type Market Price manually below).")
+                elif parallel_mode == "Specific Parallel" and not specific_parallel.strip():
+                    st.warning("Enter a Target Parallel Keyword (or switch to Base Only).")
+                else:
+                    q_graded = build_scrape_query(
+                        player_name, set_name, card_number, parallel_mode, specific_parallel,
+                        exclude_keywords, force_grade=target_slab_str
+                    )
+                    try:
+                        with st.spinner(f"Pulling 240 recent {target_slab_str} sales..."):
+                            g_json, quota = fetch_scrape_240_cached(COMPSNIPER_API_KEY, q_graded, relevance_flag="true")
+                            st.session_state["last_quota"] = quota
+                            g_rows, g_scanned, g_dropped, g_30d = parse_single_grade_comps(
+                                g_json, target_slab_str, fallback_slab_ship,
+                                parallel_mode, specific_parallel, exclude_keywords, exclude_numbered,
+                                player_name, set_name, card_number
+                            )
+                            st.session_state["tab1_graded_data"] = {
+                                "run_id": uuid.uuid4().hex[:8],
+                                "query": q_graded,
+                                "slab_str": target_slab_str,
+                                "player": player_name.strip(),
+                                "set_name": set_name.strip(),
+                                "card_number": card_number.strip(),
+                                "parallel_mode": parallel_mode,
+                                "specific_parallel": specific_parallel.strip(),
+                                "scanned": g_scanned,
+                                "dropped": g_dropped,
+                                "sales_30d": g_30d,
+                                "rows": g_rows,
+                            }
+                    except Exception as e:
+                        st.error(str(e))
+
+        t1g = st.session_state.get("tab1_graded_data")
+        comp_mkt_avg = 0.0
+        comp_run_sig = "manual"
+        if t1g:
+            comp_run_sig = t1g["run_id"]
+            drop_msg = f" | Auto-dropped **{t1g['dropped']}** outlier(s)" if t1g["dropped"] > 0 else ""
+            st.caption(
+                f"Comps for **{t1g['slab_str']}**: Scanned **{t1g['scanned']}** sales | "
+                f"30-day velocity: **{t1g['sales_30d']}** sales{drop_msg} | Query: `{t1g['query']}`"
+            )
+            if t1g["rows"]:
+                with st.expander(f"📄 Review Trimmed {t1g['slab_str']} Sold Comps ({len(t1g['rows'])})", expanded=True):
+                    df_g = pd.DataFrame(t1g["rows"])[
                         ["Include", "Trim Note", "Date", "Price Source", "Title", "Sold Price ($)", "Shipping ($)", "Total ($)", "URL"]
                     ]
-                    ed = st.data_editor(
-                        df_b,
-                        key=f"ed_{bucket_key}_{t1['run_id']}_{len(rows)}",
+                    ed_g = st.data_editor(
+                        df_g,
+                        key=f"ed_t1g_{t1g['run_id']}_{len(t1g['rows'])}",
                         column_config={
                             "Include": st.column_config.CheckboxColumn("Use?", default=True),
                             "Sold Price ($)": st.column_config.NumberColumn(format="$%.2f"),
@@ -1731,277 +2210,198 @@ with tab1:
                         hide_index=True,
                         use_container_width=True,
                     )
-                    inc = ed[ed["Include"].fillna(False)]
-                    kept_n = len(inc)
-                    if kept_n > 0:
-                        avg_tot = round(float(inc["Total ($)"].mean()), 2)
-                        avg_item = round(float(inc["Sold Price ($)"].mean()), 2)
-                else:
-                    st.info(f"No {bucket_key} sales landed inside the 240-row combined scrape.")
-
-                if len(rows) < 3:
-                    if st.button(f"Fallback: Pull Dedicated {bucket_key} Comps (1 Credit)", key=f"fb_{bucket_key}_{t1['run_id']}"):
-                        q_fb = build_scrape_query(
-                            t1["player"], t1["set_name"], t1["card_number"],
-                            t1["parallel_mode"], t1["specific_parallel"], t1["exclude_keywords"],
-                            force_grade=fallback_grade_arg
-                        )
-                        try:
-                            with st.spinner(f"Pulling dedicated {bucket_key} comps..."):
-                                fb_json, quota = fetch_scrape_240_cached(COMPSNIPER_API_KEY, q_fb, relevance_flag="true")
-                                st.session_state["last_quota"] = quota
-                                fb_buckets, _, fb_outliers, fb_p10_30d = parse_scrape_buckets(
-                                    fb_json, fallback_raw_ship, fallback_slab_ship,
-                                    t1["parallel_mode"], t1["specific_parallel"],
-                                    t1["exclude_keywords"], t1["exclude_numbered"],
-                                    t1["player"], t1["set_name"], t1["card_number"]
-                                )
-                                t1["buckets"][bucket_key] = fb_buckets[bucket_key]
-                                if bucket_key == "PSA 10":
-                                    t1["psa10_30d"] = fb_p10_30d
-                                if "outliers_removed" not in t1 or t1["outliers_removed"] is None:
-                                    t1["outliers_removed"] = {}
-                                t1["outliers_removed"][bucket_key] = fb_outliers[bucket_key]
-                                st.session_state["tab1_data"] = t1
-                                st.rerun()
-                        except Exception as e:
-                            st.error(str(e))
-                return avg_tot, avg_item, kept_n
-
-        raw_avg_allin, raw_avg_item, raw_n = render_bucket_editor(b_raw, "RAW", "RAW_ONLY")
-        p10_avg_allin, p10_avg_item, p10_n = render_bucket_editor(b_10, "PSA 10", "PSA 10")
-        p9_avg_allin, p9_avg_item, p9_n = render_bucket_editor(b_9, "PSA 9", "PSA 9")
-
-        # --- 0-Credit GemRate Quick Lookup + Optional 1-Credit Cert Lookup ---
-        st.markdown("#### 🏆 Check Gem Rate (0 Credits via GemRate)")
-        gemrate_query = build_default_psa_query(
-            t1["set_name"], t1["player"], t1["card_number"], t1["specific_parallel"]
-        )
-        gr_col1, gr_col2 = st.columns([3, 1.5])
-        with gr_col1:
-            st.code(gemrate_query, language=None)
-        with gr_col2:
-            st.link_button(
-                "🔎 Open GemRate Search",
-                "https://www.gemrate.com/universal-search",
-                use_container_width=True,
-                help="Hover the left box to click Copy, open GemRate Universal Search, and paste."
-            )
-
-        with st.expander("Optional: Pull Official PSA Gem Rate by Cert # (1 Credit)", expanded=False):
-            cert_for_gem = st.text_input(
-                "Paste any PSA Cert # of this exact card",
-                placeholder="e.g., 85123456",
-                key=f"t1_cert_{t1['run_id']}"
-            ).strip()
-            if st.button("Pull Gem Rate by Cert # (1 Credit)", key="btn_t1_cert"):
-                if not cert_for_gem:
-                    st.warning("Enter a PSA Cert # first.")
-                else:
-                    try:
-                        with st.spinner("Fetching /v1/psa/cert..."):
-                            cj, quota = fetch_psa_cert_cached(COMPSNIPER_API_KEY, cert_for_gem)
-                            st.session_state["last_quota"] = quota
-                            parsed_gem = parse_gem_rate_response(cj, source_kind="cert")
-                            last_nm = t1["player"].split()[-1].lower() if t1["player"] else ""
-                            desc_low = (parsed_gem.get("description") or "").lower()
-                            if last_nm and desc_low and last_nm not in desc_low:
-                                st.warning(
-                                    f"Cert mismatch: PSA returned '{parsed_gem['description']}', "
-                                    f"which does not appear to match '{t1['player']}'. Gem Rate was not applied."
-                                )
-                            else:
-                                st.session_state["tab1_gem_data"] = parsed_gem
-                    except Exception as e:
-                        st.error(str(e))
-
-            gem_obj = st.session_state.get("tab1_gem_data")
-            if gem_obj:
-                gem_str = f"{gem_obj['gem_rate']:.1f}%" if gem_obj["gem_rate"] is not None else "N/A"
-                pop10_str = f"{gem_obj['pop_10']:,}" if gem_obj["pop_10"] is not None else "N/A"
-                tot_str = f"{gem_obj['total_pop']:,}" if gem_obj["total_pop"] is not None else "N/A"
-                st.info(
-                    f"**Matched PSA Card:** {gem_obj['description'] or 'Unknown'} | "
-                    f"**Gem Rate:** {gem_str} | "
-                    f"**PSA 10 Pop:** {pop10_str} / **Total:** {tot_str}"
-                )
-
-        # --- Grading Decision Inputs ---
-        st.divider()
-        st.subheader("🧮 PSA Grading Breakdown & Verdict")
-
-        gem_obj = st.session_state.get("tab1_gem_data")
-        default_gem = float(gem_obj["gem_rate"]) if (gem_obj and gem_obj.get("gem_rate") is not None) else 40.0
-
-        in1, in2, in3, in4 = st.columns(4)
-        with in1:
-            raw_buy_cost = st.number_input(
-                "Raw Buy Cost All-In ($)", value=float(raw_avg_allin), min_value=0.0, step=1.0,
-                key=f"raw_in_{t1['run_id']}_{raw_avg_allin}",
-                help="0% purchase tax applied. Adjust to the actual raw listing price you are eyeing."
-            )
-        with in2:
-            psa10_exit = st.number_input(
-                "Est. PSA 10 Resale ($)", value=float(p10_avg_item), min_value=0.0, step=5.0,
-                key=f"p10_in_{t1['run_id']}_{p10_avg_item}",
-                help="Pre-filled from trimmed PSA 10 item-only sold avg."
-            )
-        with in3:
-            psa9_exit = st.number_input(
-                "Est. PSA 9 Resale ($)", value=float(p9_avg_item), min_value=0.0, step=5.0,
-                key=f"p9_in_{t1['run_id']}_{p9_avg_item}",
-                help="Pre-filled from trimmed PSA 9 item-only sold avg."
-            )
-        with in4:
-            est_gem_rate = st.number_input(
-                "Est. Gem Rate (%)", value=min(100.0, max(0.0, default_gem)), min_value=0.0, max_value=100.0, step=1.0,
-                key=f"gem_in_{t1['run_id']}_{default_gem}",
-                help="Enter GemRate's PSA 10 % (subtract 5-15 pts for unseen online raw; cap at 65-75% in-hand)."
-            )
-
-        s1, s2, s3, s4 = st.columns([2, 1, 1, 1])
-        with s1:
-            selected_tier_name = st.selectbox(
-                "Selected PSA Service Level",
-                [f"{t['name']} (${t['price']:.2f} | max ${t['max_insured']:,} | {t['min_days']}–{t['max_days']} biz days)" for t in PSA_SERVICE_LEVELS],
-                index=0,
-                key=f"tier_sel_{t1['run_id']}"
-            )
-            tier_key = selected_tier_name.split(" (")[0]
-            tier = PSA_TIER_MAP[tier_key]
-        with s2:
-            sub_size = st.number_input("Cards in Submission", min_value=1, max_value=100, value=15, step=1, key=f"subsz_{t1['run_id']}")
-        with s3:
-            inbound_ship = st.number_input("Inbound Ship / Card ($)", min_value=0.0, value=1.50, step=0.50, key=f"insh_{t1['run_id']}")
-        with s4:
-            ret_ship_card, ret_ship_tot = calc_psa_return_ship_per_card(sub_size, psa10_exit)
-            st.metric("PSA Return Ship/Card", f"${ret_ship_card:.2f}", f"${ret_ship_tot:.2f} order")
-
-        if psa10_exit > 0:
-            all_in_grade = round(tier["price"] + ret_ship_card + inbound_ship, 2)
-            econ = calc_grading_economics(
-                raw_buy_cost, all_in_grade, est_gem_rate, psa10_exit, psa9_exit,
-                FEE_CFG, target_margin_pct
-            )
-            today_dt = date.today()
-            est_back_min = add_business_days(today_dt, tier["min_days"] + 8)
-            est_back_max = add_business_days(today_dt, tier["max_days"] + 8)
-
-            warnings_list = []
-            if psa10_exit > tier["max_insured"]:
-                warnings_list.append(f"⚠️ **Upcharge Risk:** Est. PSA 10 (${psa10_exit:.2f}) exceeds {tier['name']}'s ${tier['max_insured']:,} max insured value.")
-            if tier["name"] == "Bulk" and sub_size < 15:
-                warnings_list.append("⚠️ **Bulk Minimum:** PSA Bulk requires 15+ cards (Collectors Club). Switch to **Value ($39.99)** for smaller orders.")
-            for w_msg in warnings_list:
-                st.warning(w_msg)
-
-            be_gem_str = f"{econ['be_gem']:.1f}%" if econ["be_gem"] is not None else ">100% (impossible)"
-            target_gem_note = (
-                f" (Need {econ['target_gem']:.1f}% gem rate to hit {target_margin_pct}% margin)"
-                if econ["target_gem"] is not None
-                else ""
-            )
-
-            if econ["profit_if_10"] <= 0 or econ["ev_profit"] <= 0:
-                reason_tail = (
-                    "Even a PSA 10 loses money after fees."
-                    if econ["profit_if_10"] <= 0
-                    else f"Break-even requires a {be_gem_str} gem rate."
-                )
-                st.error(
-                    f"🛑 **PASS — Do Not Grade at {tier['name']}** | "
-                    f"All-in cost **${econ['total_cost']:.2f}** vs. EV Profit **${econ['ev_profit']:+.2f}** ({econ['ev_margin']:+.1f}% margin). "
-                    f"{reason_tail}"
-                )
-            elif econ["ev_margin"] >= target_margin_pct:
-                st.success(
-                    f"✅ **GO — Worth Grading at {tier['name']}** | "
-                    f"Est. EV Profit **${econ['ev_profit']:+.2f}** (**{econ['ev_margin']:.1f}%** margin, beats your {target_margin_pct}% target) | "
-                    f"Break-Even Gem Rate: **{be_gem_str}** | Max Raw Buy: **${econ['max_raw_buy']:.2f}** | "
-                    f"Est. Back: **{est_back_min.strftime('%b %d')}–{est_back_max.strftime('%b %d, %Y')}**"
-                )
+                    inc_g = ed_g[ed_g["Include"].fillna(False)]
+                    if len(inc_g) > 0:
+                        comp_mkt_avg = round(float(inc_g["Sold Price ($)"].mean()), 2)
             else:
-                st.warning(
-                    f"🟡 **BORDERLINE — Positive EV but Below {target_margin_pct}% Target** | "
-                    f"Est. EV Profit **${econ['ev_profit']:+.2f}** ({econ['ev_margin']:.1f}% margin) | "
-                    f"Break-Even Gem Rate: **{be_gem_str}**{target_gem_note} | Max Raw Buy for {target_margin_pct}%: **${econ['max_raw_buy']:.2f}**."
-                )
+                st.info(f"No clean {t1g['slab_str']} comps matched that query. Enter Current Market Price manually below.")
 
-            k1, k2, k3, k4, k5 = st.columns(5)
-            k1.metric("All-In Cost", f"${econ['total_cost']:.2f}", f"Raw ${raw_buy_cost:.2f} + Grade ${all_in_grade:.2f}")
-            k2.metric("If PSA 10 (Net)", f"${econ['profit_if_10']:+.2f}", f"Net proceeds ${econ['net10']:.2f}")
-            k3.metric("If PSA 9 (Net)", f"${econ['profit_if_9']:+.2f}", f"Recovers {econ['psa9_recovery_pct']:.0f}% of cost")
-            k4.metric("Expected Value (EV)", f"${econ['ev_profit']:+.2f}", f"{econ['ev_margin']:+.1f}% margin @ {est_gem_rate:.0f}% gem")
-            k5.metric("Break-Even Gem Rate", be_gem_str, f"Max raw buy: ${econ['max_raw_buy']:.2f}")
-
-            st.caption(
-                f"Simplified 2-outcome PSA 10 / PSA 9 model (a PSA 8 or lower reduces real EV). {FEE_SUMMARY_CAPTION}"
+        st.subheader("🏷️ Buy-Now Analysis & Required Exit Price Calculator")
+        gb1, gb2, gb3, gb4 = st.columns([1.3, 1.3, 1.2, 1.2])
+        with gb1:
+            gb_buy_price = st.number_input(
+                "Your All-In Buy Price ($)",
+                min_value=0.0, value=100.0, step=5.0,
+                key="t1g_buy_price",
+                help="Item + inbound shipping. Modeled at 0% inbound purchase tax."
+            )
+        with gb2:
+            default_mkt_val = float(comp_mkt_avg) if comp_mkt_avg > 0 else 0.0
+            gb_market_price = st.number_input(
+                "Current Market Price ($)",
+                min_value=0.0, value=default_mkt_val, step=5.0,
+                key=f"t1g_mkt_{comp_run_sig}_{default_mkt_val}",
+                help="Auto-filled from trimmed comps if pulled, or enter manually (0 credits) from Card Ladder / eBay."
+            )
+        with gb3:
+            gb_target_pct = st.number_input(
+                "Target Profit (%)",
+                min_value=1.0, max_value=50.0, value=15.0, step=1.0,
+                key="t1g_tgt_pct"
+            )
+        with gb4:
+            gb_basis = st.radio(
+                "Profit Basis",
+                ["ROI", "Net Margin"],
+                horizontal=True,
+                key="t1g_basis",
+                help="ROI = Net Profit / Buy Price. Net Margin = Net Profit / Exit Price."
             )
 
-            if st.button("➕ Add Raw-to-PSA Target to Watchlist (Hunt Raw in Tab 4)", key=f"wl_add_t1_{t1['run_id']}"):
-                replaced = add_to_watchlist({
-                    "Active": True,
-                    "Strategy": "Buy Raw -> PSA",
-                    "Player": t1["player"],
-                    "Set": t1["set_name"],
-                    "Card #": t1["card_number"],
-                    "Parallel Mode": t1["parallel_mode"],
-                    "Specific Parallel": t1["specific_parallel"],
-                    "Hunt Condition": "Raw (Ungraded)",
-                    "Hunt Grade": "",
-                    "Est. Exit ($)": econ["ev_gross"],
-                    "Max Buy ($)": econ["max_raw_buy"],
-                    "Min Profit %": target_margin_pct,
-                    "Gem Rate (%)": est_gem_rate,
-                    "Notes": f"{tier['name']} | PSA10 ${psa10_exit:.0f} / PSA9 ${psa9_exit:.0f} | BE {be_gem_str}",
-                })
-                st.success("Updated Watchlist entry!" if replaced else "Added to Watchlist! Open Tab 4 to hunt live raw listings.")
+        if gb_buy_price > 0:
+            be_exit = solve_required_exit_price(gb_buy_price, 0.0, FEE_CFG, profit_basis="ROI", is_raw_item=False)
+            req_exit = solve_required_exit_price(gb_buy_price, gb_target_pct, FEE_CFG, profit_basis=gb_basis, is_raw_item=False)
+            req_bd = calc_ebay_sale_breakdown(req_exit, FEE_CFG, is_raw_item=False) if req_exit else None
+            req_profit = round(req_bd["net_proceeds"] - gb_buy_price, 2) if req_bd else None
 
-            with st.expander("📊 Compare All PSA Service Levels Side-by-Side"):
-                comp_rows = []
-                for t in PSA_SERVICE_LEVELS[:7]:
-                    g_cost = round(t["price"] + ret_ship_card + inbound_ship, 2)
-                    e_t = calc_grading_economics(
-                        raw_buy_cost, g_cost, est_gem_rate, psa10_exit, psa9_exit,
-                        FEE_CFG, target_margin_pct
+            max_buy_today = (
+                calc_max_buy_for_target(gb_market_price, gb_target_pct, FEE_CFG, profit_basis=gb_basis, is_raw_item=False)
+                if gb_market_price > 0
+                else 0.0
+            )
+
+            # --- Good Buy Now? Verdict ---
+            if gb_market_price > 0 and req_exit is not None:
+                mkt_prof, mkt_marg, mkt_net = calc_flip_metrics(gb_buy_price, gb_market_price, FEE_CFG, is_raw_item=False)
+                mkt_roi = round((mkt_prof / gb_buy_price) * 100.0, 1) if mkt_prof is not None else 0.0
+                disc_dollars = round(gb_market_price - gb_buy_price, 2)
+                disc_pct = round((disc_dollars / gb_market_price) * 100.0, 1)
+                needed_lift = round(req_exit - gb_market_price, 2)
+                needed_lift_pct = round((needed_lift / gb_market_price) * 100.0, 1)
+
+                if req_exit <= gb_market_price:
+                    st.success(
+                        f"✅ **GOOD BUY NOW** — Buying at **${gb_buy_price:.2f}** is **{disc_pct:.1f}% (${disc_dollars:.2f}) below market**. "
+                        f"Your required **{gb_target_pct:.0f}% {gb_basis}** exit (**${req_exit:.2f}**) is already at or below current market (**${gb_market_price:.2f}**), "
+                        f"yielding **${mkt_prof:+.2f}** (**{mkt_roi:+.1f}% ROI** / **{mkt_marg:+.1f}% margin**) if flipped today."
                     )
-                    b_min = add_business_days(today_dt, t["min_days"] + 8)
-                    b_max = add_business_days(today_dt, t["max_days"] + 8)
-                    flg = []
-                    if psa10_exit > t["max_insured"]:
-                        flg.append("⚠️ Upcharge")
-                    if t["name"] == "Bulk" and sub_size < 15:
-                        flg.append("⚠️ 15+ min")
-                    be_str_t = f"{e_t['be_gem']:.1f}%" if e_t["be_gem"] is not None else ">100%"
-                    comp_rows.append({
-                        "PSA Tier": t["name"],
-                        "Tier Fee ($)": t["price"],
-                        "All-In Grade ($)": g_cost,
-                        "Est. Back (+8d transit)": f"{b_min.strftime('%b %d')}–{b_max.strftime('%b %d')}",
-                        "If PSA 10 ($)": e_t["profit_if_10"],
-                        "If PSA 9 ($)": e_t["profit_if_9"],
-                        "EV Profit ($)": e_t["ev_profit"],
-                        "EV Margin (%)": e_t["ev_margin"],
-                        "Max Raw Buy ($)": e_t["max_raw_buy"],
-                        "Break-Even Gem": be_str_t,
-                        "Notes": " | ".join(flg) if flg else t["note"],
-                    })
-                st.dataframe(
-                    pd.DataFrame(comp_rows),
-                    column_config={
-                        "Tier Fee ($)": st.column_config.NumberColumn(format="$%.2f"),
-                        "All-In Grade ($)": st.column_config.NumberColumn(format="$%.2f"),
-                        "If PSA 10 ($)": st.column_config.NumberColumn(format="$%.2f"),
-                        "If PSA 9 ($)": st.column_config.NumberColumn(format="$%.2f"),
-                        "EV Profit ($)": st.column_config.NumberColumn(format="$%.2f"),
-                        "EV Margin (%)": st.column_config.NumberColumn(format="%.1f%%"),
-                        "Max Raw Buy ($)": st.column_config.NumberColumn(format="$%.2f"),
-                    },
-                    hide_index=True,
-                    use_container_width=True,
+                elif needed_lift_pct <= 15.0 and mkt_prof is not None and mkt_prof > 0:
+                    st.warning(
+                        f"🟡 **HOLD / APPRECIATION PLAY** — Positive profit today (**${mkt_prof:+.2f}**, {mkt_roi:+.1f}% ROI), "
+                        f"but needs **+${needed_lift:.2f} (+{needed_lift_pct:.1f}%)** above current market to hit **{gb_target_pct:.0f}% {gb_basis}** "
+                        f"(Exit **${req_exit:.2f}**). Cross-check Tab 2's 2-2-2 Ceiling & 3–6 mo trend, or negotiate down to **${max_buy_today:.2f}**."
+                    )
+                elif needed_lift_pct <= 15.0:
+                    st.warning(
+                        f"🟡 **NEEDS APPRECIATION (LOSS IF SOLD TODAY)** — Selling at today's market nets **${mkt_prof:+.2f}**. "
+                        f"You need a **+${needed_lift:.2f} (+{needed_lift_pct:.1f}%)** run-up to **${req_exit:.2f}** to hit **{gb_target_pct:.0f}% {gb_basis}**. "
+                        f"Target buy for an immediate flip: **${max_buy_today:.2f}**."
+                    )
+                else:
+                    st.error(
+                        f"🛑 **PASS / OVERPAYING** — Required exit (**${req_exit:.2f}**) sits **+${needed_lift:.2f} (+{needed_lift_pct:.1f}%)** "
+                        f"above current market (**${gb_market_price:.2f}**). To clear **{gb_target_pct:.0f}% {gb_basis}** at today's market, "
+                        f"max all-in buy is **${max_buy_today:.2f}**."
+                    )
+
+                m1, m2, m3, m4, m5 = st.columns(5)
+                buy_vs_lbl = f"{disc_pct:+.1f}% below mkt" if disc_dollars >= 0 else f"{abs(disc_pct):.1f}% above mkt"
+                m1.metric("Buy vs. Market", f"${gb_buy_price:.2f}", buy_vs_lbl)
+                m2.metric(
+                    f"Required Exit ({gb_target_pct:.0f}% {gb_basis})",
+                    f"${req_exit:.2f}",
+                    f"Net +${req_profit:.2f} | Fees ${req_bd['total_fees']:.2f}"
                 )
+                m3.metric(
+                    "If Sold @ Market Today",
+                    f"${mkt_prof:+.2f}",
+                    f"{mkt_roi:+.1f}% ROI | {mkt_marg:+.1f}% margin"
+                )
+                be_vs_mkt = round(be_exit - gb_market_price, 2) if be_exit is not None else 0.0
+                be_delta_txt = f"${abs(be_vs_mkt):.2f} below mkt" if be_vs_mkt <= 0 else f"+${be_vs_mkt:.2f} above mkt"
+                m4.metric("Break-Even Exit", f"${be_exit:.2f}" if be_exit else "N/A", be_delta_txt)
+                m5.metric(f"Max Buy @ Today's Mkt", f"${max_buy_today:.2f}", f"For {gb_target_pct:.0f}% {gb_basis} now")
+            else:
+                if req_exit is not None and req_bd is not None:
+                    st.info(
+                        f"At a **${gb_buy_price:.2f}** buy price, you need to sell at **${req_exit:.2f}** to clear "
+                        f"**{gb_target_pct:.0f}% {gb_basis}** (**+${req_profit:.2f}** net profit after **${req_bd['total_fees']:.2f}** est. eBay fees). "
+                        f"Enter a **Current Market Price ($)** above (or pull 1-credit comps) to get a **Good Buy Now** verdict."
+                    )
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("All-In Buy Price", f"${gb_buy_price:.2f}", "0% purchase tax")
+                    m2.metric("Break-Even Exit", f"${be_exit:.2f}" if be_exit else "N/A", "0% profit")
+                    m3.metric(f"Required Exit ({gb_target_pct:.0f}% {gb_basis})", f"${req_exit:.2f}", f"Net +${req_profit:.2f}")
+
+            st.caption(FEE_SUMMARY_CAPTION)
+
+            # --- 0% / 10% / 15% / 20% / 25% Exit Price Ladder ---
+            st.markdown("#### 📊 Required Exit Price Ladder (ROI vs. Net Margin)")
+            ladder_pcts = [0.0, 10.0, 15.0, 20.0, 25.0]
+            if float(gb_target_pct) not in ladder_pcts:
+                ladder_pcts = sorted(ladder_pcts + [float(gb_target_pct)])
+
+            ladder_rows = []
+            for pct_v in ladder_pcts:
+                ex_roi = solve_required_exit_price(gb_buy_price, pct_v, FEE_CFG, profit_basis="ROI", is_raw_item=False)
+                ex_mrg = solve_required_exit_price(gb_buy_price, pct_v, FEE_CFG, profit_basis="Net Margin", is_raw_item=False)
+                prof_roi = round(_raw_net_proceeds(ex_roi, FEE_CFG, False) - gb_buy_price, 2) if ex_roi else None
+                prof_mrg = round(_raw_net_proceeds(ex_mrg, FEE_CFG, False) - gb_buy_price, 2) if ex_mrg else None
+
+                if gb_market_price > 0 and ex_roi is not None:
+                    d_roi = round(((ex_roi - gb_market_price) / gb_market_price) * 100.0, 1)
+                    vs_roi_str = f"{d_roi:+.1f}%"
+                else:
+                    vs_roi_str = "—"
+
+                if gb_market_price > 0 and ex_mrg is not None:
+                    d_mrg = round(((ex_mrg - gb_market_price) / gb_market_price) * 100.0, 1)
+                    vs_mrg_str = f"{d_mrg:+.1f}%"
+                else:
+                    vs_mrg_str = "—"
+
+                lbl_t = "Break-Even (0%)" if pct_v == 0.0 else f"{pct_v:.0f}% Target"
+                ladder_rows.append({
+                    "Goal": lbl_t,
+                    "Exit — ROI ($)": ex_roi,
+                    "Net Profit — ROI ($)": prof_roi,
+                    "ROI Exit vs Mkt": vs_roi_str,
+                    "Exit — Margin ($)": ex_mrg,
+                    "Net Profit — Margin ($)": prof_mrg,
+                    "Margin Exit vs Mkt": vs_mrg_str,
+                })
+
+            st.dataframe(
+                pd.DataFrame(ladder_rows),
+                column_config={
+                    "Exit — ROI ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Net Profit — ROI ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Exit — Margin ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Net Profit — Margin ($)": st.column_config.NumberColumn(format="$%.2f"),
+                },
+                hide_index=True,
+                use_container_width=True,
+            )
+
+            # --- 1-Click Add to Watchlist ---
+            if st.button(f"➕ Add {target_slab_str} Target to Watchlist (Hunt in Tab 4)", key="wl_add_t1g"):
+                wl_p = player_name.strip() or (t1g["player"] if t1g else "")
+                wl_s = set_name.strip() or (t1g["set_name"] if t1g else "")
+                wl_n = card_number.strip() or (t1g["card_number"] if t1g else "")
+                if not wl_p:
+                    st.warning("Enter a Player Name in the top bar before adding this slab to your Watchlist.")
+                else:
+                    exit_save = gb_market_price if gb_market_price > 0 else (req_exit or 0.0)
+                    max_buy_save = max_buy_today if gb_market_price > 0 else gb_buy_price
+                    replaced = add_to_watchlist({
+                        "Active": True,
+                        "Strategy": "Flip Slab",
+                        "Player": wl_p,
+                        "Set": wl_s,
+                        "Card #": wl_n,
+                        "Parallel Mode": parallel_mode,
+                        "Specific Parallel": specific_parallel.strip(),
+                        "Hunt Condition": "Graded",
+                        "Hunt Grade": target_slab_str,
+                        "Est. Exit ($)": exit_save,
+                        "Max Buy ($)": max_buy_save,
+                        "Min Profit %": float(gb_target_pct),
+                        "Gem Rate (%)": 0.0,
+                        "Notes": f"Buy-Now Eval | Target {gb_target_pct:.0f}% {gb_basis} | Req Exit ${req_exit:.2f}" if req_exit else "Buy-Now Eval",
+                    })
+                    st.success("Updated Watchlist entry!" if replaced else "Added to Watchlist! Open Tab 4 to hunt live deals.")
         else:
-            st.info("Enter an **Est. PSA 10 Resale ($)** above (or use the fallback button in the PSA 10 Comps tab) to calculate the grading verdict.")
+            st.info("Enter **Your All-In Buy Price ($)** above to calculate required exit prices and your Good Buy Now verdict.")
 
 
 # =====================================================================
