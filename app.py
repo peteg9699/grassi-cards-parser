@@ -10,6 +10,11 @@ from datetime import datetime, date, timezone, timedelta
 from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
+try:
+    from sniper.sheets_db import SniperSheetsDB
+except Exception:
+    SniperSheetsDB = None
+
 # --- Page Config ---
 st.set_page_config(page_title="Grassi Cards: Deal & Discovery Suite", layout="wide")
 st.title("📈 Grassi Cards: Deal Evaluator, Discovery & Flip Hunter")
@@ -150,6 +155,18 @@ def load_secret(key_name):
         return ""
 
 
+@st.cache_resource(ttl=1800)
+def _connect_sniper_db(sheet_id):
+    return SniperSheetsDB(sheet_id, streamlit_secrets=st.secrets)
+
+
+def get_sniper_db():
+    sheet_id = str(load_secret("GSHEET_ID")).strip()
+    if not SniperSheetsDB or not sheet_id:
+        return None
+    return _connect_sniper_db(sheet_id)
+
+
 # --- Initialize Session State ---
 for state_key in (
     "tab1_data", "tab1_gem_data", "tab1_graded_data", "tab2_alt_data", "tab2_alt_search",
@@ -164,6 +181,9 @@ if "watchlist" not in st.session_state:
 
 if "tab3_shortlist" not in st.session_state:
     st.session_state["tab3_shortlist"] = []
+
+if "t5_refresh_ver" not in st.session_state:
+    st.session_state["t5_refresh_ver"] = 0
 
 for inp_k, inp_default in (
     ("top_player", ""),
@@ -1576,7 +1596,7 @@ def compute_seasonality_and_momentum(df_all):
 
 
 # =====================================================================
-# --- Sidebar: Credentials, Store Fees, Shipping & Watchlist CSV ---
+# --- Sidebar: Credentials, Store Fees, Shipping & Watchlist Sync ---
 # =====================================================================
 with st.sidebar:
     st.header("🎯 CompSniper API")
@@ -1656,7 +1676,7 @@ with st.sidebar:
     )
 
     st.divider()
-    st.header("📋 Watchlist CSV Sync")
+    st.header("📋 Watchlist Sync")
     wl_count = len(st.session_state.get("watchlist") or [])
     st.caption(f"Cards currently in Watchlist: **{wl_count}**")
 
@@ -1679,6 +1699,34 @@ with st.sidebar:
         mime="text/csv",
         use_container_width=True,
     )
+
+    st.caption("☁️ **Google Sheets Watchlist Sync**")
+    gs_col1, gs_col2 = st.columns(2)
+    with gs_col1:
+        if st.button("⬇️ Load Sheet", key="btn_gs_load_wl", use_container_width=True):
+            try:
+                db_wl = get_sniper_db()
+                if db_wl is None:
+                    st.warning("Configure GSHEET_ID & Service Account in Streamlit Secrets first.")
+                else:
+                    rows_wl = db_wl.load_watchlist()
+                    st.session_state["watchlist"] = normalize_watchlist_df(pd.DataFrame(rows_wl)).to_dict(orient="records")
+                    st.success(f"Loaded {len(rows_wl)} card(s).")
+                    st.rerun()
+            except Exception as e:
+                st.error(f"Sheet load failed: {e}")
+    with gs_col2:
+        if st.button("⬆️ Save Sheet", key="btn_gs_save_wl", use_container_width=True):
+            try:
+                db_wl = get_sniper_db()
+                if db_wl is None:
+                    st.warning("Configure GSHEET_ID & Service Account in Streamlit Secrets first.")
+                else:
+                    df_save = normalize_watchlist_df(pd.DataFrame(st.session_state.get("watchlist") or []))
+                    db_wl.save_watchlist(df_save.to_dict(orient="records"))
+                    st.success(f"Saved {len(df_save)} card(s) to Google Sheet!")
+            except Exception as e:
+                st.error(f"Sheet save failed: {e}")
 
     st.divider()
     st.header("📦 Fallback Comp Shipping")
@@ -1741,13 +1789,14 @@ if player_name.strip() and set_name.strip():
     )
 
 # =====================================================================
-# --- Main 4-Tab Suite ---
+# --- Main 5-Tab Suite ---
 # =====================================================================
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "💎 Tab 1: Deal Evaluator (Raw→PSA & Graded Buy-Now)",
     "📈 Tab 2: 2-Year Channel & 3–6 Mo Outlook",
     "🔭 Tab 3: Grading Discovery & Liquidity",
-    "🎯 Tab 4: Live BIN & Auction Flip Hunter (Free)"
+    "🎯 Tab 4: Live BIN & Auction Flip Hunter (Free)",
+    "🤖 Tab 5: Auto-Sniper Queue (Myibidder / Gixen)"
 ])
 
 # =====================================================================
@@ -2310,7 +2359,7 @@ with tab1:
                 be_vs_mkt = round(be_exit - gb_market_price, 2) if be_exit is not None else 0.0
                 be_delta_txt = f"${abs(be_vs_mkt):.2f} below mkt" if be_vs_mkt <= 0 else f"+${be_vs_mkt:.2f} above mkt"
                 m4.metric("Break-Even Exit", f"${be_exit:.2f}" if be_exit else "N/A", be_delta_txt)
-                m5.metric(f"Max Buy @ Today's Mkt", f"${max_buy_today:.2f}", f"For {gb_target_pct:.0f}% {gb_basis} now")
+                m5.metric("Max Buy @ Today's Mkt", f"${max_buy_today:.2f}", f"For {gb_target_pct:.0f}% {gb_basis} now")
             else:
                 if req_exit is not None and req_bd is not None:
                     st.info(
@@ -3196,7 +3245,7 @@ with tab4:
                     add_to_watchlist(sr_item)
                 st.rerun()
         with wl_b2:
-            st.caption("Download your Watchlist CSV in the sidebar anytime so it persists across Streamlit Cloud reboots.")
+            st.caption("Use **⬆️ Save Sheet** in the sidebar to sync this Watchlist to Google Sheets for automatic background scans.")
 
         wl_df_curr = normalize_watchlist_df(pd.DataFrame(st.session_state.get("watchlist") or []))
         edited_wl = st.data_editor(
@@ -3492,3 +3541,204 @@ with tab4:
             )
         else:
             st.info("No auctions ending within your window currently sit below your Max Buy ceiling.")
+
+
+# =====================================================================
+# TAB 5: AUTOMATED AUCTION SNIPER REVIEW QUEUE (GOOGLE SHEETS BACKED)
+# =====================================================================
+with tab5:
+    st.caption(
+        "Your **5-minute daily sanity check**. Background GitHub Actions scans feed vetted deals here automatically. "
+        "Verify the card photo & parsed parallel, mark winners **APPROVED**, and send them to **Myibidder** or **Gixen**."
+    )
+
+    t5_top1, t5_top2, t5_top3, t5_top4 = st.columns([1.4, 1.2, 1.2, 1.6])
+    with t5_top1:
+        if st.button("🔄 Refresh Queue from Google Sheet", type="primary", use_container_width=True, key="btn_t5_refresh"):
+            st.session_state.pop("t5_queue_df", None)
+            st.session_state["t5_refresh_ver"] = st.session_state.get("t5_refresh_ver", 0) + 1
+    with t5_top2:
+        t5_lane_filter = st.selectbox("Lane", ["All", "Watchlist", "Discovery"], index=0, key="t5_lane_flt")
+    with t5_top3:
+        t5_status_filter = st.multiselect(
+            "Status", ["NEW", "APPROVED", "EXPORTED", "SKIPPED"],
+            default=["NEW", "APPROVED"], key="t5_stat_flt"
+        )
+    with t5_top4:
+        t5_hide_ended = st.checkbox("Hide Ended Auctions", value=True, key="t5_hide_ended")
+
+    try:
+        sniper_db = get_sniper_db()
+    except Exception as db_err:
+        sniper_db = None
+        st.error(f"Google Sheets connection error: {db_err}")
+
+    if sniper_db is None:
+        st.info(
+            "Connect your **Grassi Cards Sniper DB** Google Sheet by adding `GSHEET_ID` and "
+            "`GOOGLE_SERVICE_ACCOUNT_JSON` to Streamlit Cloud → **Settings → Secrets**."
+        )
+    else:
+        if "t5_queue_df" not in st.session_state:
+            with st.spinner("Loading Sniper Queue from Google Sheet..."):
+                st.session_state["t5_queue_df"] = sniper_db.load_queue_df()
+
+        q_df = st.session_state["t5_queue_df"].copy()
+
+        if q_df.empty:
+            st.info("No deals queued yet. Trigger a manual run in **GitHub → Actions → Grassi Cards Auto-Sniper Scan** to populate your first batch.")
+        else:
+            # Refresh live Time Left & ended status on display
+            now_utc_t5 = datetime.now(timezone.utc)
+            live_time_left = []
+            is_ended_flags = []
+            for end_s in q_df["Ends (UTC)"].astype(str):
+                dt_end = parse_iso_date(end_s)
+                if not dt_end:
+                    live_time_left.append("N/A")
+                    is_ended_flags.append(False)
+                else:
+                    sec_left = (dt_end - now_utc_t5).total_seconds()
+                    if sec_left <= 0:
+                        live_time_left.append("Ended")
+                        is_ended_flags.append(True)
+                    else:
+                        h_l, m_l = divmod(int(sec_left // 60), 60)
+                        live_time_left.append(f"{h_l}h {m_l}m" if h_l > 0 else f"{m_l}m")
+                        is_ended_flags.append(False)
+
+            q_df["Time Left"] = live_time_left
+            q_df["_ended"] = is_ended_flags
+            q_df["_row_idx"] = q_df.index
+
+            for num_c in ("Confidence", "Est. Exit ($)", "Current Bid ($)", "Inbound Ship ($)", "Max Bid ($)", "Headroom ($)", "Est. Profit ($)", "Fee ($)"):
+                q_df[num_c] = pd.to_numeric(q_df[num_c], errors="coerce").fillna(0.0)
+
+            view_mask = q_df["Status"].isin(t5_status_filter)
+            if t5_lane_filter != "All":
+                view_mask &= (q_df["Lane"] == t5_lane_filter)
+            if t5_hide_ended:
+                view_mask &= (~q_df["_ended"])
+
+            view_df = q_df[view_mask].copy()
+
+            # --- Daily Capital Guardrail Banner ---
+            g1, g2, g3, g4 = st.columns([1.2, 1.2, 1.2, 1.4])
+            with g1:
+                daily_budget_cap = st.number_input("Daily Cash Budget ($)", min_value=50.0, value=300.0, step=50.0, key="t5_budget")
+            with g2:
+                est_win_rate = st.slider("Est. Auction Win Rate (%)", min_value=5, max_value=60, value=20, step=5, key="t5_winrate")
+
+            st.caption(f"Showing **{len(view_df)}** of **{len(q_df)}** total queued auctions. Change **Status** to `APPROVED` or `SKIPPED`, then click **Save Decisions**.")
+
+            display_cols = [
+                "_row_idx", "Status", "Image URL", "Lane", "Time Left", "Parsed Card",
+                "Title", "Confidence", "Comp Source", "Comp Count",
+                "Est. Exit ($)", "Current Bid ($)", "Inbound Ship ($)",
+                "Max Bid ($)", "Est. Profit ($)", "Bids", "Item ID", "URL"
+            ]
+            editor_key = (
+                f"t5_queue_editor_{st.session_state.get('t5_refresh_ver', 0)}_"
+                f"{t5_lane_filter}_{'-'.join(sorted(t5_status_filter))}_{t5_hide_ended}"
+            )
+            edited_t5 = st.data_editor(
+                view_df[display_cols],
+                key=editor_key,
+                column_config={
+                    "_row_idx": None,
+                    "Status": st.column_config.SelectboxColumn(
+                        "Status", options=["NEW", "APPROVED", "SKIPPED", "EXPORTED"], required=True
+                    ),
+                    "Image URL": st.column_config.ImageColumn("Photo", width="small"),
+                    "Confidence": st.column_config.NumberColumn("Conf", format="%.2f"),
+                    "Est. Exit ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Current Bid ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Inbound Ship ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "Max Bid ($)": st.column_config.NumberColumn("Max Bid ($)", format="$%.2f"),
+                    "Est. Profit ($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "URL": st.column_config.LinkColumn("eBay", display_text="Open"),
+                },
+                disabled=[
+                    "Image URL", "Lane", "Time Left", "Parsed Card", "Title", "Confidence",
+                    "Comp Source", "Comp Count", "Est. Exit ($)", "Current Bid ($)",
+                    "Inbound Ship ($)", "Est. Profit ($)", "Bids", "Item ID", "URL"
+                ],
+                hide_index=True,
+                use_container_width=True,
+            )
+
+            approved_now = edited_t5[edited_t5["Status"] == "APPROVED"]
+            total_approved_bids = float(approved_now["Max Bid ($)"].sum())
+            est_cash_outlay = round(total_approved_bids * (est_win_rate / 100.0), 2)
+
+            g3.metric("Approved Max-Bid Total", f"${total_approved_bids:,.2f}", f"{len(approved_now)} snipe(s)")
+            g4.metric(
+                f"Est. Spend (@ {est_win_rate}% win)",
+                f"${est_cash_outlay:,.2f}",
+                "⚠️ Over Daily Cap" if est_cash_outlay > daily_budget_cap else "✅ Within Daily Cap",
+                delta_color="inverse" if est_cash_outlay > daily_budget_cap else "normal",
+            )
+
+            act1, act2 = st.columns([1.6, 2.4])
+            with act1:
+                if st.button("💾 Save Status & Max Bid Edits to Google Sheet", type="primary", use_container_width=True, key="btn_t5_save"):
+                    full_df = st.session_state["t5_queue_df"].copy()
+                    full_df["Max Bid ($)"] = pd.to_numeric(full_df["Max Bid ($)"], errors="coerce").fillna(0.0)
+                    for _, erow in edited_t5.iterrows():
+                        r_idx = int(erow["_row_idx"])
+                        full_df.at[r_idx, "Status"] = erow["Status"]
+                        full_df.at[r_idx, "Max Bid ($)"] = round(float(erow["Max Bid ($)"]), 2)
+                    sniper_db.save_queue_df(full_df)
+                    st.session_state["t5_queue_df"] = full_df
+                    st.success("Saved decisions to Google Sheet!")
+            with act2:
+                st.caption("Tip: You can tweak any **Max Bid ($)** right inside the table before saving and exporting.")
+
+            # --- Sniper Handoff: Myibidder Quick-Copy + Gixen CSV ---
+            if not approved_now.empty:
+                st.divider()
+                st.subheader(f"🎯 Ready to Snipe ({len(approved_now)} Approved Auction(s))")
+
+                snipe_offset = st.number_input("Snipe Offset (seconds before end)", min_value=3, max_value=15, value=6, step=1, key="t5_offset")
+
+                ho1, ho2 = st.columns(2)
+                with ho1:
+                    st.markdown("#### 🎯 Myibidder Web Quick-Copy ($0)")
+                    st.link_button("Open Myibidder Web Dashboard", "https://www.myibidder.com/", use_container_width=True)
+                    for _, arow in approved_now.iterrows():
+                        item_id_s = str(arow["Item ID"]).strip()
+                        max_b_s = f"{float(arow['Max Bid ($)']):.2f}"
+                        st.markdown(f"**{arow['Parsed Card']}** — Ends in `{arow['Time Left']}`")
+                        mc1, mc2 = st.columns(2)
+                        with mc1:
+                            st.code(item_id_s, language=None)
+                        with mc2:
+                            st.code(max_b_s, language=None)
+
+                with ho2:
+                    st.markdown("#### ⚡ Gixen Mirror Bulk CSV (Ready Anytime)")
+                    gixen_df = pd.DataFrame([
+                        {
+                            "item_id": str(r["Item ID"]).strip(),
+                            "max_bid": f"{float(r['Max Bid ($)']):.2f}",
+                            "snipe_offset": int(snipe_offset),
+                            "comment": f"Exit ${float(r['Est. Exit ($)']):.0f} | {str(r['Parsed Card'])[:40]}",
+                        }
+                        for _, r in approved_now.iterrows()
+                    ])
+                    st.download_button(
+                        f"⬇️ Download Gixen CSV ({len(gixen_df)} Snipes)",
+                        data=gixen_df.to_csv(index=False).encode("utf-8"),
+                        file_name=f"grassi_snipes_{date.today().strftime('%Y%m%d')}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                    )
+                    if st.button("✅ Mark Approved Rows as EXPORTED", use_container_width=True, key="btn_t5_mark_exp"):
+                        full_df = st.session_state["t5_queue_df"].copy()
+                        for _, erow in approved_now.iterrows():
+                            full_df.at[int(erow["_row_idx"]), "Status"] = "EXPORTED"
+                        sniper_db.save_queue_df(full_df)
+                        st.session_state["t5_queue_df"] = full_df
+                        st.session_state["t5_refresh_ver"] = st.session_state.get("t5_refresh_ver", 0) + 1
+                        st.success("Marked as EXPORTED in Google Sheet!")
+                        st.rerun()
