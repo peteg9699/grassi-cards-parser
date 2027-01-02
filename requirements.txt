@@ -1,3 +1,7 @@
 streamlit
-google-generativeai
 pandas
+requests
+google-genai>=1.0.0
+pydantic>=2.0.0
+gspread>=6.1.0
+google-auth>=2.30.0
